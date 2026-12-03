@@ -31,3 +31,11 @@ Sole `@stellar/stellar-sdk` encapsulation package for **Reseed** (pinned to `@st
 - **Constants:** `RESEED_KDF_VERSION`, `RESEED_KDF_MIN_SEED_BYTES`, `RESEED_KDF_ALIAS_PATTERN`
 - **Public derivation functions:** `deriveAccountPublicKey`, `deriveContractSalt`, `deriveContractId`, `deriveSacId`
 - **Secret isolation:** Uses Node.js `crypto.hkdfSync` (`SHA-256`) with strict domain separation (`reseed:v1:account:<network>:<alias>` and `reseed:v1:salt:<network>:<alias>`). Raw seeds and `Keypair` instances exist strictly in memory inside `@reseed/stellar` and are never exposed in public exports, DTOs, logs, or error messages.
+
+### Friendbot Client (Task 5, test-only networks)
+
+- **Public surface:** `FriendbotClient`, `validateFriendbotUrl`, `computeBackoffDelayMs`, `DEFAULT_FRIENDBOT_URLS`, `FriendbotRequestError`, and configuration/result DTOs (`FriendbotClientOptions`, `FriendbotFundingResult`, `FriendbotNetworkProvider`).
+- **Supported networks only:** Exclusively `quickstart`, `testnet`, and `futurenet` (refuses `mainnet` / `pubnet` and Horizon hosts; forbids insecure remote HTTP).
+- **Endpoint resolution order:** (1) explicit validated `friendbotUrl`, (2) `rpcClient.getNetwork().friendbotUrl` (with passphrase + mainnet validation), (3) documented defaults (`http://localhost:8000/friendbot`, `https://friendbot.stellar.org/`, `https://friendbot-futurenet.stellar.org/`) unless `allowDefaultFallback: false`.
+- **Quickstart 502/503 warmup retry policy:** Bounded exponential backoff (`baseDelayMs=500`, `maxDelayMs=4000`, default `maxRetries=5`, hard max `10`) applies strictly to HTTP `502` and `503` on `quickstart`. Unrelated HTTP errors (`400`, `404`, `429`, `500`, `504`), timeouts (`timeoutMs` default `10_000`ms), transport failures, and `testnet`/`futurenet` requests never enter warmup retry loops.
+- **Usability & security:** Uses `redirect: "error"` to block unvalidated HTTP redirects, validates `computeBackoffDelayMs` bounds (`0..MAX_FRIENDBOT_DELAY_MS`), and returns `FriendbotFundingResult` with `accountVerifiedOnLedger: false` (HTTP acceptance does not prove on-ledger account usability; verify via `StellarRpcClient.getAccountEntry`). Raw response bodies, account addresses, `S...` seeds, Bearer tokens, URL credentials, query strings, and raw HTTP request/response objects are never exposed in DTOs or errors.
