@@ -1,0 +1,264 @@
+import { Keypair, Networks, xdr, type rpc } from "@stellar/stellar-sdk";
+import { describe, expect, it, vi } from "vitest";
+import {
+  InvalidInputError,
+  MAX_LEDGER_ENTRIES_PER_REQUEST,
+  MainnetRefusedError,
+  NetworkMismatchError,
+  RpcRequestError,
+} from "../src/index.js";
+import {
+  createRpcClientWithAdapter,
+  type RpcServerAdapter,
+} from "../src/rpc-client.js";
+
+function createDummyLedgerHeader(): xdr.LedgerHeader {
+  return new xdr.LedgerHeader({
+    ledgerVersion: 23,
+    previousLedgerHash: Buffer.alloc(32),
+    scpValue: new xdr.StellarValue({
+      txSetHash: Buffer.alloc(32),
+      closeTime: 1700000000n,
+      upgrades: [],
+      ext: xdr.StellarValueExt.stellarValueBasic(),
+    }),
+    txSetResultHash: Buffer.alloc(32),
+    bucketListHash: Buffer.alloc(32),
+    ledgerSeq: 120,
+    totalCoins: 1000n,
+    feePool: 0n,
+    inflationSeq: 0,
+    idPool: 0n,
+    baseFee: 100,
+    baseReserve: 5000000,
+    maxTxSetSize: 100,
+    skipList: [Buffer.alloc(32), Buffer.alloc(32), Buffer.alloc(32), Buffer.alloc(32)],
+    ext: xdr.LedgerHeaderExt.v0(),
+  });
+}
+
+function createFakeAdapter(overrides: Partial<RpcServerAdapter> = {}): RpcServerAdapter {
+  const header = createDummyLedgerHeader();
+  const metadataXdr = xdr.LedgerCloseMeta.v0(
+    new xdr.LedgerCloseMetaV0({
+      ledgerHeader: new xdr.LedgerHeaderHistoryEntry({
+        hash: Buffer.alloc(32),
+        header,
+        ext: xdr.LedgerHeaderHistoryEntryExt.v0(),
+      }),
+      txSet: new xdr.TransactionSet({
+        previousLedgerHash: Buffer.alloc(32),
+        txs: [],
+      }),
+      txProcessing: [],
+      upgradesProcessing: [],
+      scpInfo: [],
+    }),
+  );
+
+  return {
+    getHealth: () =>
+      Promise.resolve({
+        status: "healthy",
+        latestLedger: 120,
+        oldestLedger: 1,
+        ledgerRetentionWindow: 120960,
+      }),
+    getNetwork: () =>
+      Promise.resolve({
+        passphrase: Networks.TESTNET,
+        protocolVersion: "23",
+        friendbotUrl: "https://friendbot.stellar.org/?secret=drop",
+      }),
+    getLatestLedger: () =>
+      Promise.resolve({
+        id: "abc123",
+        sequence: 120,
+        protocolVersion: "23",
+        closeTime: "1700000000",
+        headerXdr: header,
+        metadataXdr,
+      }),
+    getLedgerEntries: () =>
+      Promise.resolve({
+        latestLedger: 120,
+        entries: [],
+      }),
+    ...overrides,
+  };
+}
+
+describe("packages/stellar StellarRpcClient", () => {
+  it("verifies readiness, redacts friendbot query params, and validates passphrase", async () => {
+    const client = createRpcClientWithAdapter("testnet", createFakeAdapter());
+
+    const ready = await client.verifyReady();
+    expect(ready.health.status).toBe("healthy");
+    expect(ready.health.latestLedger).toBe(120);
+    expect(ready.network).toEqual({
+      network: "testnet",
+      passphrase: Networks.TESTNET,
+      protocolVersion: "23",
+      friendbotUrl: "https://friendbot.stellar.org/",
+    });
+  });
+
+  it("refuses mainnet passphrase and rejects mismatched passphrases from getNetwork()", async () => {
+    const mainnetNode = createRpcClientWithAdapter(
+      "testnet",
+      createFakeAdapter({
+        getNetwork: () =>
+          Promise.resolve({
+            passphrase: Networks.PUBLIC,
+            protocolVersion: "23",
+          }),
+      }),
+    );
+    await expect(mainnetNode.getNetwork()).rejects.toThrow(MainnetRefusedError);
+
+    const mismatchedNode = createRpcClientWithAdapter(
+      "quickstart",
+      createFakeAdapter({
+        getNetwork: () =>
+          Promise.resolve({
+            passphrase: Networks.FUTURENET,
+            protocolVersion: "23",
+          }),
+      }),
+    );
+    await expect(mismatchedNode.getNetwork()).rejects.toThrow(NetworkMismatchError);
+  });
+
+  it("loads account summary from base64 XDR via getLedgerEntries and returns null when absent", async () => {
+    // Test-only ephemeral keypair (never funded or committed).
+    const kp = Keypair.random();
+    const accountKey = xdr.LedgerKey.account(
+      new xdr.LedgerKeyAccount({ accountId: kp.xdrPublicKey() }),
+    );
+    const accountData = xdr.LedgerEntryData.account(
+      new xdr.AccountEntry({
+        accountId: kp.xdrPublicKey(),
+        balance: 100000000000n,
+        seqNum: 42n,
+        numSubEntries: 2,
+        inflationDest: null,
+        flags: 0,
+        homeDomain: "",
+        thresholds: Buffer.from([1, 0, 0, 0]),
+        signers: [],
+        ext: xdr.AccountEntryExt.v0(),
+      }),
+    );
+
+    const foundClient = createRpcClientWithAdapter(
+      "quickstart",
+      createFakeAdapter({
+        getLedgerEntries: () =>
+          Promise.resolve({
+            latestLedger: 55,
+            entries: [{ key: accountKey, val: accountData, lastModifiedLedgerSeq: 54 }],
+          }),
+      }),
+    );
+
+    await expect(foundClient.getAccountSummary(kp.publicKey())).resolves.toEqual({
+      accountId: kp.publicKey(),
+      sequence: "42",
+      balanceStroops: "100000000000",
+      numSubEntries: 2,
+    });
+
+    const missingClient = createRpcClientWithAdapter("quickstart", createFakeAdapter());
+    await expect(missingClient.getAccountSummary(kp.publicKey())).resolves.toBeNull();
+  });
+
+  it("rejects secret keys passed as account IDs without echoing the secret", async () => {
+    // Test-only ephemeral keypair (never funded or committed).
+    const kp = Keypair.random();
+    const secret = kp.secret();
+    const client = createRpcClientWithAdapter("quickstart", createFakeAdapter());
+
+    let caught: unknown;
+    try {
+      await client.getAccountSummary(secret);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(InvalidInputError);
+    expect((caught as Error).message).not.toContain(secret);
+  });
+
+  it("chunks getLedgerEntriesBase64 at 200 keys and validates base64 LedgerKey XDR", async () => {
+    // Test-only ephemeral keypair (never funded or committed).
+    const kp = Keypair.random();
+    const keyB64 = xdr.LedgerKey.account(
+      new xdr.LedgerKeyAccount({ accountId: kp.xdrPublicKey() }),
+    ).toXdr("base64");
+
+    const spy = vi.fn<RpcServerAdapter["getLedgerEntries"]>(() =>
+      Promise.resolve({
+        latestLedger: 99,
+        entries: [],
+      }),
+    );
+    const client = createRpcClientWithAdapter("testnet", createFakeAdapter({ getLedgerEntries: spy }));
+
+    const keys = Array.from({ length: MAX_LEDGER_ENTRIES_PER_REQUEST + 5 }, () => keyB64);
+    const result = await client.getLedgerEntriesBase64(keys);
+
+    expect(result.latestLedger).toBe(99);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy.mock.calls[0]).toHaveLength(MAX_LEDGER_ENTRIES_PER_REQUEST);
+    expect(spy.mock.calls[1]).toHaveLength(5);
+
+    await expect(client.getLedgerEntriesBase64(["not-valid-xdr"])).rejects.toThrow(
+      InvalidInputError,
+    );
+  });
+
+  it("sanitizes secret-shaped strings and URL credentials from RPC errors", async () => {
+    // Test-only ephemeral secret string to verify redaction (never logged or committed).
+    const fakeSecret = Keypair.random().secret();
+    const client = createRpcClientWithAdapter(
+      "testnet",
+      createFakeAdapter({
+        getHealth: () =>
+          Promise.reject(
+            new Error(
+              `Failed calling https://user:pw@rpc.example.org/rpc?key=abc with ${fakeSecret}`,
+            ),
+          ),
+      }),
+    );
+
+    let caught: unknown;
+    try {
+      await client.getHealth();
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(RpcRequestError);
+    const message = (caught as Error).message;
+    expect(message).not.toContain(fakeSecret);
+    expect(message).not.toContain("pw");
+    expect(message).not.toContain("key=abc");
+    expect(message).toContain("[REDACTED_SECRET]");
+  });
+
+  it("exposes getLatestLedger DTO without leaking raw SDK XDR instances", async () => {
+    const client = createRpcClientWithAdapter("testnet", createFakeAdapter());
+    const ledger = await client.getLatestLedger();
+    expect(ledger).toEqual({
+      id: "abc123",
+      sequence: 120,
+      protocolVersion: "23",
+      closeTime: "1700000000",
+    });
+
+    // Type-level smoke check ensuring RpcServerAdapter aligns with rpc.Server
+    const _: (s: rpc.Server) => RpcServerAdapter = (s) => s;
+    expect(typeof _).toBe("function");
+  });
+});

@@ -18,7 +18,13 @@ export default defineConfig(
     languageOptions: {
       parserOptions: {
         projectService: {
-          allowDefaultProject: ["eslint.config.mjs", "vitest.config.ts", "test/*.ts"],
+          allowDefaultProject: [
+            "eslint.config.mjs",
+            "vitest.config.ts",
+            "test/*.ts",
+            "packages/*/test/*.ts",
+            "apps/*/test/*.ts",
+          ],
           defaultProject: "tsconfig.test.json",
         },
         tsconfigRootDir: import.meta.dirname,
