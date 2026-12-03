@@ -1,5 +1,5 @@
-import { Keypair, StrKey, rpc, xdr } from "@stellar/stellar-sdk";
-import { InvalidInputError, RpcRequestError, StellarBoundaryError } from "./errors.js";
+import { rpc, xdr } from "@stellar/stellar-sdk";
+import { RpcRequestError, StellarBoundaryError } from "./errors.js";
 import {
   assertNetworkPassphraseMatches,
   redactUrl,
@@ -7,6 +7,20 @@ import {
   type NetworkConfig,
   type SupportedNetwork,
 } from "./networks.js";
+import {
+  buildAccountLedgerKeyXdr,
+  buildContractDataLedgerKeyXdr,
+  buildTrustlineLedgerKeyXdr,
+  decodeAccountEntryXdr,
+  decodeContractDataEntryXdr,
+  decodeTrustlineEntryXdr,
+  parseLedgerKeyBase64,
+  type ContractDataKeyInput,
+  type DecodedAccountEntry,
+  type DecodedContractDataEntry,
+  type DecodedTrustlineEntry,
+  type IssuedAssetRef,
+} from "./xdr.js";
 
 /**
  * Maximum ledger keys permitted per Stellar RPC `getLedgerEntries` request.
@@ -174,6 +188,81 @@ export class StellarRpcClient {
   }
 
   /**
+   * Fetches decoded `AccountEntry` state via `getLedgerEntries` (never swallows
+   * RPC errors). Returns `null` when the account does not exist on the ledger.
+   *
+   * @see https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getLedgerEntries
+   */
+  async getAccountEntry(accountId: string): Promise<DecodedAccountEntry | null> {
+    const entry = await this.#fetchSingleLedgerEntry(
+      "getAccountEntry",
+      buildAccountLedgerKeyXdr(accountId),
+    );
+    if (entry === null) {
+      return null;
+    }
+    if (entry.val.type !== "account") {
+      throw new RpcRequestError(
+        "getAccountEntry",
+        `Unexpected ledger entry type "${entry.val.type}".`,
+      );
+    }
+    return decodeAccountEntryXdr(entry.val.value);
+  }
+
+  /**
+   * Fetches decoded `TrustLineEntry` state for an account and issued asset.
+   * Returns `null` when the trustline does not exist on the ledger.
+   *
+   * @see https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getLedgerEntries
+   */
+  async getTrustlineEntry(
+    accountId: string,
+    asset: IssuedAssetRef,
+  ): Promise<DecodedTrustlineEntry | null> {
+    const entry = await this.#fetchSingleLedgerEntry(
+      "getTrustlineEntry",
+      buildTrustlineLedgerKeyXdr(accountId, asset),
+    );
+    if (entry === null) {
+      return null;
+    }
+    if (entry.val.type !== "trustline") {
+      throw new RpcRequestError(
+        "getTrustlineEntry",
+        `Unexpected ledger entry type "${entry.val.type}".`,
+      );
+    }
+    return decodeTrustlineEntryXdr(entry.val.value);
+  }
+
+  /**
+   * Fetches decoded `ContractDataEntry` state for a contract ID and key.
+   * Returns `null` when the entry does not exist on the ledger.
+   *
+   * @see https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getLedgerEntries
+   */
+  async getContractDataEntry(
+    contractId: string,
+    key: ContractDataKeyInput,
+  ): Promise<DecodedContractDataEntry | null> {
+    const entry = await this.#fetchSingleLedgerEntry(
+      "getContractDataEntry",
+      buildContractDataLedgerKeyXdr(contractId, key),
+    );
+    if (entry === null) {
+      return null;
+    }
+    if (entry.val.type !== "contractData") {
+      throw new RpcRequestError(
+        "getContractDataEntry",
+        `Unexpected ledger entry type "${entry.val.type}".`,
+      );
+    }
+    return decodeContractDataEntryXdr(entry.val.value);
+  }
+
+  /**
    * Fetches account existence, sequence number, balance, and subentry count
    * via `getLedgerEntries` (never swallows RPC failures, unlike `server.getAccount`).
    *
@@ -182,44 +271,29 @@ export class StellarRpcClient {
    * @see https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getLedgerEntries
    */
   async getAccountSummary(accountId: string): Promise<RpcAccountSummary | null> {
-    if (!StrKey.isValidEd25519PublicKey(accountId)) {
-      throw new InvalidInputError(
-        "Account identifier must be a valid Stellar Ed25519 public key (G...).",
-      );
+    const entry = await this.getAccountEntry(accountId);
+    if (entry === null) {
+      return null;
     }
+    return {
+      accountId: entry.accountId,
+      sequence: entry.sequence,
+      balanceStroops: entry.balanceStroops,
+      numSubEntries: entry.numSubEntries,
+    };
+  }
 
-    const key = xdr.LedgerKey.account(
-      new xdr.LedgerKeyAccount({
-        accountId: Keypair.fromPublicKey(accountId).xdrPublicKey(),
-      }),
-    );
-
+  async #fetchSingleLedgerEntry(
+    operation: string,
+    key: xdr.LedgerKey,
+  ): Promise<rpc.Api.LedgerEntryResult | null> {
     let res: rpc.Api.GetLedgerEntriesResponse;
     try {
       res = await this.#server.getLedgerEntries(key);
     } catch (error) {
-      throw wrapRpcError("getAccountSummary", error);
+      throw wrapRpcError(operation, error);
     }
-
-    const first = res.entries[0];
-    if (first === undefined) {
-      return null;
-    }
-
-    if (first.val.type !== "account") {
-      throw new RpcRequestError(
-        "getAccountSummary",
-        `Unexpected ledger entry type "${first.val.type}".`,
-      );
-    }
-
-    const entry = first.val.value;
-    return {
-      accountId,
-      sequence: entry.seqNum.toString(),
-      balanceStroops: entry.balance.toString(),
-      numSubEntries: entry.numSubEntries,
-    };
+    return res.entries[0] ?? null;
   }
 
   /**
@@ -237,15 +311,9 @@ export class StellarRpcClient {
       return { latestLedger: latest.sequence, entries: [] };
     }
 
-    const parsedKeys = keysBase64.map((rawKey, index) => {
-      try {
-        return xdr.LedgerKey.fromXdr(rawKey, "base64");
-      } catch {
-        throw new InvalidInputError(
-          `Invalid base64 LedgerKey XDR at index ${String(index)}.`,
-        );
-      }
-    });
+    const parsedKeys = keysBase64.map((rawKey, index) =>
+      parseLedgerKeyBase64(rawKey, `LedgerKey at index ${String(index)}`),
+    );
 
     let latestLedger = 0;
     const collected: RpcLedgerEntryBase64[] = [];

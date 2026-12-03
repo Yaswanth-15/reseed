@@ -1,4 +1,4 @@
-import { Keypair, Networks, xdr, type rpc } from "@stellar/stellar-sdk";
+import { Address, Asset, Keypair, Networks, StrKey, xdr, type rpc } from "@stellar/stellar-sdk";
 import { describe, expect, it, vi } from "vitest";
 import {
   InvalidInputError,
@@ -215,6 +215,23 @@ describe("packages/stellar StellarRpcClient", () => {
     await expect(client.getLedgerEntriesBase64(["not-valid-xdr"])).rejects.toThrow(
       InvalidInputError,
     );
+    // Reject non-canonical base64 (whitespace padding, unpadded, non-zero trailing pad bits).
+    const b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const padCharIdx = b64Alphabet.indexOf(keyB64.charAt(keyB64.length - 3));
+    const nonZeroPadKeyB64 = `${keyB64.slice(0, -3)}${b64Alphabet.charAt(padCharIdx ^ 1)}==`;
+    for (const nonCanonical of [` ${keyB64}`, `${keyB64}\n`, keyB64.replace(/=+$/, ""), nonZeroPadKeyB64]) {
+      await expect(client.getLedgerEntriesBase64([nonCanonical])).rejects.toThrow(InvalidInputError);
+    }
+
+    // Reject invalid runtime durability on getContractDataEntry without silently mapping to temporary.
+    await expect(
+      // Test-only deterministic contract ID.
+      client.getContractDataEntry(StrKey.encodeContract(Buffer.alloc(32, 1)), {
+        kind: "symbol",
+        symbol: "Admin",
+        durability: "invalid" as "persistent",
+      }),
+    ).rejects.toThrow(InvalidInputError);
   });
 
   it("sanitizes secret-shaped strings and URL credentials from RPC errors", async () => {
@@ -269,5 +286,151 @@ describe("packages/stellar StellarRpcClient", () => {
     // Type-level smoke check ensuring RpcServerAdapter aligns with rpc.Server
     const _: (s: rpc.Server) => RpcServerAdapter = (s) => s;
     expect(typeof _).toBe("function");
+  });
+
+  it("decodes AccountEntry, TrustLineEntry, and ContractDataEntry via typed RPC helpers and handles missing entries", async () => {
+    // Test-only ephemeral keypairs and deterministic contract ID.
+    const accountKp = Keypair.random();
+    const issuerKp = Keypair.random();
+    const contractId = StrKey.encodeContract(Buffer.alloc(32, 9));
+
+    const accountEntryData = xdr.LedgerEntryData.account(
+      new xdr.AccountEntry({
+        accountId: accountKp.xdrPublicKey(),
+        balance: 50000000n,
+        seqNum: 7n,
+        numSubEntries: 1,
+        inflationDest: null,
+        flags: 2,
+        homeDomain: "test.reseed",
+        thresholds: Buffer.from([1, 1, 2, 3]),
+        signers: [],
+        ext: xdr.AccountEntryExt.v0(),
+      }),
+    );
+
+    const trustlineEntryData = xdr.LedgerEntryData.trustline(
+      new xdr.TrustLineEntry({
+        accountId: accountKp.xdrPublicKey(),
+        asset: new Asset("USDC", issuerKp.publicKey()).toTrustLineXdrObject(),
+        balance: 1000n,
+        limit: 500000n,
+        flags: 1,
+        ext: xdr.TrustLineEntryExt.v0(),
+      }),
+    );
+
+    const sacInstanceData = xdr.LedgerEntryData.contractData(
+      new xdr.ContractDataEntry({
+        ext: xdr.ExtensionPoint.v0(),
+        contract: Address.fromString(contractId).toScAddress(),
+        key: xdr.ScVal.scvLedgerKeyContractInstance(),
+        durability: xdr.ContractDataDurability.persistent,
+        val: xdr.ScVal.scvContractInstance(
+          new xdr.ScContractInstance({
+            executable: xdr.ContractExecutable.contractExecutableStellarAsset(),
+            storage: null,
+          }),
+        ),
+      }),
+    );
+
+    const presentClient = createRpcClientWithAdapter(
+      "testnet",
+      createFakeAdapter({
+        getLedgerEntries: (key) => {
+          switch (key.type) {
+            case "account":
+              return Promise.resolve({
+                latestLedger: 150,
+                entries: [{ key, val: accountEntryData, lastModifiedLedgerSeq: 149 }],
+              });
+            case "trustline":
+              return Promise.resolve({
+                latestLedger: 150,
+                entries: [{ key, val: trustlineEntryData, lastModifiedLedgerSeq: 149 }],
+              });
+            case "contractData":
+              return Promise.resolve({
+                latestLedger: 150,
+                entries: [{ key, val: sacInstanceData, lastModifiedLedgerSeq: 149 }],
+              });
+            default:
+              return Promise.resolve({ latestLedger: 150, entries: [] });
+          }
+        },
+      }),
+    );
+
+    const decodedAccount = await presentClient.getAccountEntry(accountKp.publicKey());
+    expect(decodedAccount).toEqual({
+      type: "account",
+      accountId: accountKp.publicKey(),
+      balanceStroops: "50000000",
+      sequence: "7",
+      numSubEntries: 1,
+      flags: 2,
+      homeDomain: "test.reseed",
+      thresholds: { masterWeight: 1, low: 1, medium: 2, high: 3 },
+      signers: [],
+    });
+
+    const decodedTrustline = await presentClient.getTrustlineEntry(accountKp.publicKey(), {
+      type: "issued",
+      code: "USDC",
+      issuer: issuerKp.publicKey(),
+    });
+    expect(decodedTrustline).toEqual({
+      type: "trustline",
+      accountId: accountKp.publicKey(),
+      asset: { type: "issued", code: "USDC", issuer: issuerKp.publicKey() },
+      balanceStroops: "1000",
+      limitStroops: "500000",
+      flags: 1,
+    });
+
+    const decodedInstance = await presentClient.getContractDataEntry(contractId, {
+      kind: "instance",
+    });
+    expect(decodedInstance?.instance).toEqual({
+      executable: { type: "stellarAsset" },
+    });
+
+    const missingClient = createRpcClientWithAdapter(
+      "testnet",
+      createFakeAdapter({
+        getLedgerEntries: () => Promise.resolve({ latestLedger: 150, entries: [] }),
+      }),
+    );
+    expect(await missingClient.getAccountEntry(accountKp.publicKey())).toBeNull();
+    expect(
+      await missingClient.getTrustlineEntry(accountKp.publicKey(), {
+        type: "issued",
+        code: "USDC",
+        issuer: issuerKp.publicKey(),
+      }),
+    ).toBeNull();
+    expect(await missingClient.getContractDataEntry(contractId, { kind: "instance" })).toBeNull();
+
+    const mismatchedClient = createRpcClientWithAdapter(
+      "testnet",
+      createFakeAdapter({
+        getLedgerEntries: (key) =>
+          Promise.resolve({
+            latestLedger: 150,
+            entries: [{ key, val: accountEntryData, lastModifiedLedgerSeq: 149 }],
+          }),
+      }),
+    );
+    await expect(
+      mismatchedClient.getTrustlineEntry(accountKp.publicKey(), {
+        type: "issued",
+        code: "USDC",
+        issuer: issuerKp.publicKey(),
+      }),
+    ).rejects.toThrow(RpcRequestError);
+    await expect(
+      mismatchedClient.getContractDataEntry(contractId, { kind: "instance" }),
+    ).rejects.toThrow(RpcRequestError);
   });
 });
