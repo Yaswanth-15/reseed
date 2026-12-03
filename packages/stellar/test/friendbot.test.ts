@@ -9,6 +9,7 @@ import {
   FriendbotClient,
   FriendbotRequestError,
   InvalidInputError,
+  MAX_FRIENDBOT_DELAY_MS,
   MAX_FRIENDBOT_RETRIES,
   MainnetRefusedError,
   NetworkMismatchError,
@@ -548,17 +549,21 @@ describe("packages/stellar FriendbotClient", () => {
     expect(transportCaught).toBeInstanceOf(FriendbotRequestError);
     const tErr = transportCaught as FriendbotRequestError;
     expect(tErr.message).not.toContain(fakeSecret);
+    expect(tErr.message).not.toContain(accountId);
     expect(tErr.message).not.toContain("toppw");
     expect(tErr.message).not.toContain("my.jwt.tok");
     expect(tErr.message).not.toContain("secret=drop");
+    expect(tErr.message).not.toContain("addr=");
     expect(tErr.message).toContain("[REDACTED_SECRET]");
     expect(tErr.message).toContain("Bearer [REDACTED_TOKEN]");
 
     const sanitizedCause = tErr.cause as Error & { response?: unknown; request?: unknown };
     expect(sanitizedCause).toBeInstanceOf(Error);
     expect(sanitizedCause.message).not.toContain(fakeSecret);
+    expect(sanitizedCause.message).not.toContain(accountId);
     expect(sanitizedCause.message).not.toContain("toppw");
     expect(sanitizedCause.message).not.toContain("secret=drop");
+    expect(sanitizedCause.message).not.toContain("addr=");
     expect(sanitizedCause.response).toBeUndefined();
     expect(sanitizedCause.request).toBeUndefined();
   });
@@ -626,5 +631,109 @@ describe("packages/stellar FriendbotClient", () => {
       () => new FriendbotClient("quickstart", { baseDelayMs: 5000, maxDelayMs: 1000 }),
     ).toThrow(InvalidInputError);
     expect(() => new FriendbotClient("testnet", { maxRetries: 1 })).toThrow(InvalidInputError);
+  });
+
+  it("validates public computeBackoffDelayMs inputs and edge boundaries", () => {
+    // Valid boundary cases
+    expect(computeBackoffDelayMs(0, 0, 0)).toBe(0);
+    expect(computeBackoffDelayMs(0, 500, 4000)).toBe(500);
+    expect(computeBackoffDelayMs(3, 500, 4000)).toBe(4000);
+    expect(computeBackoffDelayMs(2000, 0, 4000)).toBe(0);
+    expect(computeBackoffDelayMs(1000, 500, 4000)).toBe(4000);
+    expect(
+      computeBackoffDelayMs(0, MAX_FRIENDBOT_DELAY_MS, MAX_FRIENDBOT_DELAY_MS),
+    ).toBe(MAX_FRIENDBOT_DELAY_MS);
+    expect(
+      computeBackoffDelayMs(10, MAX_FRIENDBOT_DELAY_MS, MAX_FRIENDBOT_DELAY_MS),
+    ).toBe(MAX_FRIENDBOT_DELAY_MS);
+
+    // Invalid retryIndex values
+    for (const badRetry of [-1, 0.5, Number.NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => computeBackoffDelayMs(badRetry, 500, 4000)).toThrow(InvalidInputError);
+    }
+
+    // Invalid baseDelayMs / maxDelayMs values
+    for (const badDelay of [-1, 1.5, Number.NaN, Infinity, -Infinity, MAX_FRIENDBOT_DELAY_MS + 1]) {
+      expect(() => computeBackoffDelayMs(0, badDelay, MAX_FRIENDBOT_DELAY_MS)).toThrow(
+        InvalidInputError,
+      );
+      expect(() => computeBackoffDelayMs(0, 0, badDelay)).toThrow(InvalidInputError);
+    }
+
+    expect(() => computeBackoffDelayMs(0, 1000, 500)).toThrow(InvalidInputError);
+  });
+
+  it("forbids HTTP redirects (redirect: error), never retries redirects, and redacts account/query params", async () => {
+    // Test-only ephemeral account public key.
+    const accountId = Keypair.random().publicKey();
+    const observedInits: { method: string; redirect: string }[] = [];
+
+    // 1. Fetch called with redirect: "error" and rejects when transport aborts on redirect.
+    const sleepSpy = vi.fn(() => Promise.resolve());
+    const redirectRejectedClient = createFriendbotClientWithTransport("quickstart", {
+      fetch: (_url, init) => {
+        observedInits.push({ method: init.method, redirect: init.redirect });
+        return Promise.reject(
+          new TypeError(
+            `Unexpected redirect from /friendbot?addr=${accountId}&foo=bar to https://evil.example/steal?addr=${accountId}`,
+          ),
+        );
+      },
+      sleep: sleepSpy,
+    });
+
+    let caughtRedirectErr: unknown;
+    try {
+      await redirectRejectedClient.fundAccount(accountId);
+    } catch (error) {
+      caughtRedirectErr = error;
+    }
+    expect(observedInits).toEqual([{ method: "GET", redirect: "error" }]);
+    expect(sleepSpy).not.toHaveBeenCalled();
+    expect(caughtRedirectErr).toBeInstanceOf(FriendbotRequestError);
+    const err = caughtRedirectErr as FriendbotRequestError;
+    expect(err.attempts).toBe(1);
+    expect(err.retryable).toBe(false);
+    expect(err.message).toContain("disallowed HTTP redirect");
+    expect(err.message).not.toContain(accountId);
+    expect(err.message).not.toContain("addr=");
+    expect(err.message).not.toContain("foo=bar");
+    expect((err.cause as Error).message).not.toContain(accountId);
+    expect((err.cause as Error).message).not.toContain("addr=");
+    expect((err.cause as Error).message).not.toContain("foo=bar");
+
+    // 2. Explicit 3xx response status must never retry or succeed.
+    for (const status of [301, 302, 307, 308]) {
+      let calls = 0;
+      const client3xx = createFriendbotClientWithTransport("quickstart", {
+        fetch: (_url, init) => {
+          calls++;
+          expect(init.redirect).toBe("error");
+          return Promise.resolve({
+            status,
+            ok: false,
+            redirected: false,
+            json: () => Promise.resolve({}),
+          });
+        },
+        sleep: sleepSpy,
+      });
+      await expect(client3xx.fundAccount(accountId)).rejects.toThrow(FriendbotRequestError);
+      expect(calls).toBe(1);
+    }
+
+    // 3. Even a response claiming ok=true & redirected=true must never succeed as funded.
+    const transparentRedirectClient = createFriendbotClientWithTransport("testnet", {
+      fetch: () =>
+        Promise.resolve({
+          status: 200,
+          ok: true,
+          redirected: true,
+          json: () => Promise.resolve({ hash: "a".repeat(64), successful: true }),
+        }),
+    });
+    await expect(transparentRedirectClient.fundAccount(accountId)).rejects.toThrow(
+      FriendbotRequestError,
+    );
   });
 });

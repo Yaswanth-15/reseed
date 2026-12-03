@@ -123,6 +123,7 @@ export interface FriendbotFundingResult {
 export interface FriendbotHttpResponse {
   readonly status: number;
   readonly ok: boolean;
+  readonly redirected?: boolean;
   json(): Promise<unknown>;
 }
 
@@ -132,7 +133,11 @@ export interface FriendbotHttpResponse {
 export interface FriendbotTransportAdapter {
   readonly fetch?: (
     url: string,
-    init: { readonly method: "GET"; readonly signal: AbortSignal },
+    init: {
+      readonly method: "GET";
+      readonly redirect: "error";
+      readonly signal: AbortSignal;
+    },
   ) => Promise<FriendbotHttpResponse>;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly scheduleTimeout?: (callback: () => void, ms: number) => unknown;
@@ -221,14 +226,44 @@ export function validateFriendbotUrl(network: SupportedNetwork, rawUrl: string):
 /**
  * Computes the deterministic exponential backoff delay in milliseconds for a given
  * zero-based retry attempt index (`retryIndex = 0` after the initial attempt fails).
+ *
+ * Rejects non-integer/negative `retryIndex`, non-integer/negative/non-finite delays,
+ * delays exceeding {@link MAX_FRIENDBOT_DELAY_MS}, or `maxDelayMs < baseDelayMs`.
  */
 export function computeBackoffDelayMs(
   retryIndex: number,
   baseDelayMs: number,
   maxDelayMs: number,
 ): number {
-  const scaled = baseDelayMs * 2 ** retryIndex;
-  return Math.min(maxDelayMs, scaled);
+  if (!Number.isSafeInteger(retryIndex) || retryIndex < 0) {
+    throw new InvalidInputError("Friendbot retryIndex must be a non-negative integer.");
+  }
+  const validBase = validateIntegerInRange(
+    baseDelayMs,
+    0,
+    MAX_FRIENDBOT_DELAY_MS,
+    "Friendbot baseDelayMs",
+  );
+  const validMax = validateIntegerInRange(
+    maxDelayMs,
+    0,
+    MAX_FRIENDBOT_DELAY_MS,
+    "Friendbot maxDelayMs",
+  );
+  if (validMax < validBase) {
+    throw new InvalidInputError(
+      "Friendbot maxDelayMs must be greater than or equal to baseDelayMs.",
+    );
+  }
+  if (validBase === 0 || validMax === 0) {
+    return 0;
+  }
+  // MAX_FRIENDBOT_DELAY_MS is 30_000 (< 2^15), so for validBase >= 1 any retryIndex >= 31
+  // strictly saturates at validMax without floating-point overflow (2^1024 = Infinity).
+  if (retryIndex >= 31) {
+    return validMax;
+  }
+  return Math.min(validMax, validBase * 2 ** retryIndex);
 }
 
 function buildFundingRequestUrl(baseEndpointUrl: string, accountId: string): string {
@@ -275,6 +310,57 @@ function parseFriendbotJsonPayload(
     ...(ledger !== undefined ? { ledger } : {}),
     ...(typeof successful === "boolean" ? { successful } : {}),
   };
+}
+
+function scrubAccountAndQueryText(text: string, accountId: string): string {
+  return text
+    .replaceAll(accountId, "[REDACTED_ACCOUNT]")
+    .replace(/[?&][A-Za-z0-9_.-]+=[^\s&]*/g, "");
+}
+
+function scrubTransportError(
+  error: unknown,
+  accountId: string,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet<object>(),
+): unknown {
+  if (depth >= 5 || error === null || error === undefined) {
+    return error;
+  }
+  if (typeof error === "string") {
+    return scrubAccountAndQueryText(error, accountId);
+  }
+  if (typeof error !== "object") {
+    return error;
+  }
+  if (seen.has(error)) {
+    return "[CYCLIC_CAUSE]";
+  }
+  seen.add(error);
+
+  if (error instanceof Error) {
+    const scrubbed = new Error(scrubAccountAndQueryText(error.message, accountId));
+    scrubbed.name = error.name;
+    if (error.stack !== undefined) {
+      scrubbed.stack = scrubAccountAndQueryText(error.stack, accountId);
+    }
+    const rawCode = (error as { code?: unknown }).code;
+    if (typeof rawCode === "string" || typeof rawCode === "number") {
+      (scrubbed as Error & { code?: string | number }).code = rawCode;
+    }
+    if ("cause" in error && error.cause !== undefined) {
+      scrubbed.cause = scrubTransportError(error.cause, accountId, depth + 1, seen);
+    }
+    return scrubbed;
+  }
+  return error;
+}
+
+function isRedirectError(error: unknown): boolean {
+  if (error instanceof Error) {
+    return error.message.toLowerCase().includes("redirect");
+  }
+  return false;
 }
 
 function isAbortOrTimeoutError(error: unknown): boolean {
@@ -454,6 +540,7 @@ export class FriendbotClient {
       const response = await this.#executeSingleAttempt(
         requestUrl,
         baseEndpointUrl,
+        accountId,
         attemptNumber,
       );
 
@@ -518,6 +605,7 @@ export class FriendbotClient {
   async #executeSingleAttempt(
     requestUrl: string,
     redactedEndpointUrl: string,
+    accountId: string,
     attemptNumber: number,
   ): Promise<FriendbotHttpResponse> {
     const controller = new AbortController();
@@ -526,23 +614,53 @@ export class FriendbotClient {
     }, this.timeoutMs);
 
     try {
-      return await this.#fetchFn(requestUrl, {
+      const response = await this.#fetchFn(requestUrl, {
         method: "GET",
+        redirect: "error",
         signal: controller.signal,
       });
+      if (response.redirected === true || (response.status >= 300 && response.status < 400)) {
+        const statusSuffix =
+          response.status >= 300 && response.status < 400
+            ? ` (HTTP ${String(response.status)})`
+            : "";
+        throw new FriendbotRequestError(
+          `Friendbot endpoint "${redactedEndpointUrl}" returned a disallowed HTTP redirect${statusSuffix}.`,
+          {
+            ...(response.status >= 300 && response.status < 400
+              ? { statusCode: response.status }
+              : {}),
+            attempts: attemptNumber,
+            retryable: false,
+          },
+        );
+      }
+      return response;
     } catch (error) {
+      if (error instanceof FriendbotRequestError) {
+        throw error;
+      }
+      const scrubbedCause = scrubTransportError(error, accountId);
       if (controller.signal.aborted || isAbortOrTimeoutError(error)) {
         throw new FriendbotRequestError(
           `Friendbot request timed out after ${String(this.timeoutMs)}ms calling "${redactedEndpointUrl}".`,
           { attempts: attemptNumber, retryable: false },
-          { cause: error },
+          { cause: scrubbedCause },
         );
       }
-      const detail = error instanceof Error ? error.message : String(error);
+      if (isRedirectError(error)) {
+        throw new FriendbotRequestError(
+          `Friendbot endpoint "${redactedEndpointUrl}" attempted a disallowed HTTP redirect.`,
+          { attempts: attemptNumber, retryable: false },
+          { cause: scrubbedCause },
+        );
+      }
+      const rawDetail = error instanceof Error ? error.message : String(error);
+      const detail = scrubAccountAndQueryText(rawDetail, accountId);
       throw new FriendbotRequestError(
         `Friendbot transport request failed calling "${redactedEndpointUrl}": ${detail}`,
         { attempts: attemptNumber, retryable: false },
-        { cause: error },
+        { cause: scrubbedCause },
       );
     } finally {
       this.#clearTimeoutFn(timeoutHandle);
