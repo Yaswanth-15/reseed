@@ -180,6 +180,22 @@ export class InvalidInputError extends StellarBoundaryError {
 }
 
 /**
+ * Thrown when decoding a Stellar `LedgerKey` or `LedgerEntryData` variant outside
+ * the approved Phase 1 MVP scope (e.g. offers, liquidity pools, claimable balances).
+ */
+export class UnsupportedLedgerEntryError extends StellarBoundaryError {
+  readonly entryType: string;
+
+  constructor(entryType: string) {
+    super(
+      "UNSUPPORTED_LEDGER_ENTRY",
+      `Unsupported ledger entry type "${entryType}" for Phase 1 MVP.`,
+    );
+    this.entryType = entryType;
+  }
+}
+
+/**
  * Thrown when a Stellar RPC call fails or returns an invalid response.
  */
 export class RpcRequestError extends StellarBoundaryError {

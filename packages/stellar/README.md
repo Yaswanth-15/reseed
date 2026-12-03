@@ -10,8 +10,18 @@ Sole `@stellar/stellar-sdk` encapsulation package for **Reseed** (pinned to `@st
 - **Base64 XDR only:** Uses base64 XDR decoding via `@stellar/stellar-sdk`; `xdrFormat: "json"` is forbidden.
 - **Secret hygiene:** `StellarBoundaryError`, `sanitizeErrorMessage`, and `sanitizeErrorCause` strip `S...` secret seeds, Bearer tokens, URL userinfo, query strings, and raw HTTP client objects across both surfaced messages and nested `cause` chains.
 
-## Public Surface (Task 2)
+## Public Surface
+
+### Network & RPC Client (Task 2)
 
 - `SUPPORTED_NETWORKS`, `resolveNetworkConfig`, `assertSupportedNetworkName`, `assertNotMainnetPassphrase`, `assertNetworkPassphraseMatches`, `getExpectedPassphrase`, `redactUrl`
-- `StellarRpcClient` (`getHealth`, `getNetwork`, `getLatestLedger`, `getAccountSummary`, `getLedgerEntriesBase64`, `verifyReady`)
-- Typed errors: `StellarBoundaryError`, `MainnetRefusedError`, `UnsupportedNetworkError`, `NetworkMismatchError`, `InvalidRpcUrlError`, `InvalidInputError`, `RpcRequestError`
+- `StellarRpcClient` (`getHealth`, `getNetwork`, `getLatestLedger`, `getAccountSummary`, `getAccountEntry`, `getTrustlineEntry`, `getContractDataEntry`, `getLedgerEntriesBase64`, `verifyReady`)
+- Typed errors: `StellarBoundaryError`, `MainnetRefusedError`, `UnsupportedNetworkError`, `NetworkMismatchError`, `InvalidRpcUrlError`, `InvalidInputError`, `UnsupportedLedgerEntryError`, `RpcRequestError`
+
+### Base64 XDR Builders & Decoders (Task 3)
+
+- **LedgerKey builders (base64 XDR):** `buildAccountLedgerKeyBase64`, `buildTrustlineLedgerKeyBase64`, `buildContractDataLedgerKeyBase64`, `buildContractInstanceLedgerKeyBase64`
+- **LedgerKey decoder:** `decodeLedgerKeyBase64` -> `DecodedLedgerKey`
+- **LedgerEntryData decoders:** `decodeLedgerEntryDataBase64`, `decodeAccountEntryBase64`, `decodeTrustlineEntryBase64`, `decodeContractDataEntryBase64`
+- **Domain DTOs (zero `@stellar/stellar-sdk` type leakage):** `IssuedAssetRef`, `ClassicAssetRef`, `ContractDataDurability`, `ContractDataKeyInput`, `DecodedAccountEntry`, `DecodedTrustlineEntry`, `DecodedContractDataEntry`, `DecodedContractInstance`, `DecodedContractExecutable`, `DecodedLedgerEntryData`, `DecodedLedgerKey`
+- Non-MVP entry variants (`offer`, `data`, `claimableBalance`, `liquidityPool`, `contractCode`, `configSetting`, `ttl`, `trustline:assetTypePoolShare`) throw `UnsupportedLedgerEntryError`; malformed base64/XDR throws `InvalidInputError`.
