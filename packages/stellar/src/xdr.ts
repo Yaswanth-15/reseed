@@ -126,7 +126,7 @@ function wrapDecodeError(label: string, error: unknown): StellarBoundaryError {
   return new InvalidInputError(`Invalid ${label} XDR: ${detail}`);
 }
 
-function assertValidPublicKey(accountId: string, label = "Account identifier"): void {
+export function assertValidPublicKey(accountId: string, label = "Account identifier"): void {
   if (typeof accountId !== "string" || !StrKey.isValidEd25519PublicKey(accountId)) {
     throw new InvalidInputError(
       `${label} must be a valid Stellar Ed25519 public key (G...).`,
@@ -156,13 +156,13 @@ function assertCanonicalBase64(rawBase64: string, label: string): string {
   return rawBase64;
 }
 
-function assertRuntimeObject(value: unknown, message: string): void {
+export function assertRuntimeObject(value: unknown, message: string): void {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new InvalidInputError(message);
   }
 }
 
-function toSdkAsset(asset: IssuedAssetRef): Asset {
+export function toSdkAsset(asset: IssuedAssetRef): Asset {
   assertRuntimeObject(asset, "Issued asset must specify type, asset code, and issuer.");
   const runtimeType: unknown = asset.type;
   if (

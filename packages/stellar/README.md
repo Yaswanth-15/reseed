@@ -25,3 +25,9 @@ Sole `@stellar/stellar-sdk` encapsulation package for **Reseed** (pinned to `@st
 - **LedgerEntryData decoders:** `decodeLedgerEntryDataBase64`, `decodeAccountEntryBase64`, `decodeTrustlineEntryBase64`, `decodeContractDataEntryBase64`
 - **Domain DTOs (zero `@stellar/stellar-sdk` type leakage):** `IssuedAssetRef`, `ClassicAssetRef`, `ContractDataDurability`, `ContractDataKeyInput`, `DecodedAccountEntry`, `DecodedTrustlineEntry`, `DecodedContractDataEntry`, `DecodedContractInstance`, `DecodedContractExecutable`, `DecodedLedgerEntryData`, `DecodedLedgerKey`
 - Non-MVP entry variants (`offer`, `data`, `claimableBalance`, `liquidityPool`, `contractCode`, `configSetting`, `ttl`, `trustline:assetTypePoolShare`) throw `UnsupportedLedgerEntryError`; non-canonical/malformed base64, invalid XDR, and invalid durability values throw sanitized `InvalidInputError`.
+
+### Deterministic Derivation (`reseed-kdf-v1`, Task 4)
+
+- **Constants:** `RESEED_KDF_VERSION`, `RESEED_KDF_MIN_SEED_BYTES`, `RESEED_KDF_ALIAS_PATTERN`
+- **Public derivation functions:** `deriveAccountPublicKey`, `deriveContractSalt`, `deriveContractId`, `deriveSacId`
+- **Secret isolation:** Uses Node.js `crypto.hkdfSync` (`SHA-256`) with strict domain separation (`reseed:v1:account:<network>:<alias>` and `reseed:v1:salt:<network>:<alias>`). Raw seeds and `Keypair` instances exist strictly in memory inside `@reseed/stellar` and are never exposed in public exports, DTOs, logs, or error messages.

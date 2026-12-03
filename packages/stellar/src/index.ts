@@ -69,3 +69,19 @@ export {
   type DecodedTrustlineEntry,
   type IssuedAssetRef,
 } from "./xdr.js";
+export {
+  RESEED_KDF_ALIAS_PATTERN,
+  RESEED_KDF_MIN_SEED_BYTES,
+  RESEED_KDF_VERSION,
+  deriveAccountPublicKey,
+  deriveContractId,
+  deriveContractSalt,
+  deriveSacId,
+  type DeriveContractIdInput,
+  type DeriveForAliasInput,
+  type DeriveSacIdInput,
+  type DerivedAccountIdentity,
+  type DerivedContractId,
+  type DerivedContractSalt,
+  type DerivedSacId,
+} from "./derivation.js";
