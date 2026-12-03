@@ -215,6 +215,23 @@ describe("packages/stellar StellarRpcClient", () => {
     await expect(client.getLedgerEntriesBase64(["not-valid-xdr"])).rejects.toThrow(
       InvalidInputError,
     );
+    // Reject non-canonical base64 (whitespace padding, unpadded, non-zero trailing pad bits).
+    const b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const padCharIdx = b64Alphabet.indexOf(keyB64.charAt(keyB64.length - 3));
+    const nonZeroPadKeyB64 = `${keyB64.slice(0, -3)}${b64Alphabet.charAt(padCharIdx ^ 1)}==`;
+    for (const nonCanonical of [` ${keyB64}`, `${keyB64}\n`, keyB64.replace(/=+$/, ""), nonZeroPadKeyB64]) {
+      await expect(client.getLedgerEntriesBase64([nonCanonical])).rejects.toThrow(InvalidInputError);
+    }
+
+    // Reject invalid runtime durability on getContractDataEntry without silently mapping to temporary.
+    await expect(
+      // Test-only deterministic contract ID.
+      client.getContractDataEntry(StrKey.encodeContract(Buffer.alloc(32, 1)), {
+        kind: "symbol",
+        symbol: "Admin",
+        durability: "invalid" as "persistent",
+      }),
+    ).rejects.toThrow(InvalidInputError);
   });
 
   it("sanitizes secret-shaped strings and URL credentials from RPC errors", async () => {

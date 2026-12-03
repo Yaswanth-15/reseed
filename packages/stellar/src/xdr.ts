@@ -1,5 +1,9 @@
 import { Address, Asset, Keypair, StrKey, xdr } from "@stellar/stellar-sdk";
-import { InvalidInputError, UnsupportedLedgerEntryError } from "./errors.js";
+import {
+  InvalidInputError,
+  StellarBoundaryError,
+  UnsupportedLedgerEntryError,
+} from "./errors.js";
 
 /**
  * Classic issued Stellar asset reference (`CODE:ISSUER`).
@@ -109,10 +113,21 @@ export type DecodedLedgerKey =
       readonly keyXdr: string;
     };
 
-const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// RFC 4648 canonical standard Base64: no whitespace, standard alphabet, exact
+// "=" / "==" padding, and zero-valued unused trailing padding bits.
+const CANONICAL_BASE64_PATTERN =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)$/;
+
+function wrapDecodeError(label: string, error: unknown): StellarBoundaryError {
+  if (error instanceof StellarBoundaryError) {
+    return error;
+  }
+  const detail = error instanceof Error ? error.message : String(error);
+  return new InvalidInputError(`Invalid ${label} XDR: ${detail}`);
+}
 
 function assertValidPublicKey(accountId: string, label = "Account identifier"): void {
-  if (!StrKey.isValidEd25519PublicKey(accountId)) {
+  if (typeof accountId !== "string" || !StrKey.isValidEd25519PublicKey(accountId)) {
     throw new InvalidInputError(
       `${label} must be a valid Stellar Ed25519 public key (G...).`,
     );
@@ -120,20 +135,43 @@ function assertValidPublicKey(accountId: string, label = "Account identifier"): 
 }
 
 function assertValidContractId(contractId: string): void {
-  if (!StrKey.isValidContract(contractId)) {
+  if (typeof contractId !== "string" || !StrKey.isValidContract(contractId)) {
     throw new InvalidInputError("Contract identifier must be a valid Stellar contract ID (C...).");
   }
 }
 
-function assertNonEmptyBase64(rawBase64: string, label: string): string {
-  const trimmed = rawBase64.trim();
-  if (trimmed.length === 0 || trimmed.length % 4 !== 0 || !BASE64_PATTERN.test(trimmed)) {
-    throw new InvalidInputError(`Malformed base64 string for ${label}.`);
+function assertCanonicalBase64(rawBase64: string, label: string): string {
+  if (
+    typeof rawBase64 !== "string" ||
+    rawBase64.length === 0 ||
+    rawBase64.length % 4 !== 0 ||
+    !CANONICAL_BASE64_PATTERN.test(rawBase64)
+  ) {
+    throw new InvalidInputError(`Non-canonical or malformed base64 string for ${label}.`);
   }
-  return trimmed;
+  const decoded = Buffer.from(rawBase64, "base64");
+  if (decoded.toString("base64") !== rawBase64) {
+    throw new InvalidInputError(`Non-canonical or malformed base64 string for ${label}.`);
+  }
+  return rawBase64;
+}
+
+function assertRuntimeObject(value: unknown, message: string): void {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new InvalidInputError(message);
+  }
 }
 
 function toSdkAsset(asset: IssuedAssetRef): Asset {
+  assertRuntimeObject(asset, "Issued asset must specify type, asset code, and issuer.");
+  const runtimeType: unknown = asset.type;
+  if (
+    runtimeType !== "issued" ||
+    typeof asset.code !== "string" ||
+    typeof asset.issuer !== "string"
+  ) {
+    throw new InvalidInputError("Issued asset must specify type, asset code, and issuer.");
+  }
   assertValidPublicKey(asset.issuer, "Asset issuer");
   try {
     return new Asset(asset.code, asset.issuer);
@@ -144,13 +182,27 @@ function toSdkAsset(asset: IssuedAssetRef): Asset {
 }
 
 function toDurabilityXdr(durability: ContractDataDurability): xdr.ContractDataDurability {
-  return durability === "persistent"
-    ? xdr.ContractDataDurability.persistent
-    : xdr.ContractDataDurability.temporary;
+  switch (durability) {
+    case "persistent":
+      return xdr.ContractDataDurability.persistent;
+    case "temporary":
+      return xdr.ContractDataDurability.temporary;
+    default:
+      throw new InvalidInputError(
+        'Contract data durability must be "persistent" or "temporary".',
+      );
+  }
 }
 
 function decodeDurabilityXdr(durability: xdr.ContractDataDurability): ContractDataDurability {
-  return durability.name === "persistent" ? "persistent" : "temporary";
+  switch (durability.name) {
+    case "persistent":
+      return "persistent";
+    case "temporary":
+      return "temporary";
+    default:
+      throw new InvalidInputError("Invalid ContractDataDurability XDR value.");
+  }
 }
 
 function encodePublicKeyXdr(publicKey: xdr.PublicKey): string {
@@ -301,6 +353,8 @@ export function buildContractDataLedgerKeyXdr(
   key: ContractDataKeyInput,
 ): xdr.LedgerKey {
   assertValidContractId(contractId);
+  assertRuntimeObject(key, "Contract data key input must be a non-null object.");
+
   const contractAddress = Address.fromString(contractId).toScAddress();
 
   let scKey: xdr.ScVal;
@@ -312,23 +366,26 @@ export function buildContractDataLedgerKeyXdr(
       durability = xdr.ContractDataDurability.persistent;
       break;
     case "symbol":
-      if (key.symbol.length === 0 || key.symbol.length > 32) {
+      durability = toDurabilityXdr(key.durability);
+      if (typeof key.symbol !== "string" || key.symbol.length === 0 || key.symbol.length > 32) {
         throw new InvalidInputError("Soroban symbol key must be 1 to 32 characters.");
       }
       scKey = xdr.ScVal.scvSymbol(key.symbol);
-      durability = toDurabilityXdr(key.durability);
       break;
     case "rawKeyXdr": {
-      const normalized = assertNonEmptyBase64(key.keyScValBase64, "ScVal key");
-      try {
-        scKey = xdr.ScVal.fromXdr(normalized, "base64");
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        throw new InvalidInputError(`Invalid ScVal key XDR: ${detail}`);
-      }
       durability = toDurabilityXdr(key.durability);
+      const canonical = assertCanonicalBase64(key.keyScValBase64, "ScVal key");
+      try {
+        scKey = xdr.ScVal.fromXdr(canonical, "base64");
+      } catch (error) {
+        throw wrapDecodeError("ScVal key", error);
+      }
       break;
     }
+    default:
+      throw new InvalidInputError(
+        'Contract data key kind must be "instance", "symbol", or "rawKeyXdr".',
+      );
   }
 
   return xdr.LedgerKey.contractData(
@@ -341,42 +398,52 @@ export function buildContractDataLedgerKeyXdr(
 }
 
 /**
+ * Internal SDK-typed parser enforcing canonical base64 and `LedgerKey` XDR
+ * decoding for both {@link decodeLedgerKeyBase64} and batch RPC queries.
+ */
+export function parseLedgerKeyBase64(keyBase64: string, label = "LedgerKey"): xdr.LedgerKey {
+  const canonical = assertCanonicalBase64(keyBase64, label);
+  try {
+    return xdr.LedgerKey.fromXdr(canonical, "base64");
+  } catch (error) {
+    throw wrapDecodeError(label, error);
+  }
+}
+
+/**
  * Decodes a base64-encoded `LedgerKey` XDR string into a clean domain DTO.
- * Rejects malformed base64/XDR with {@link InvalidInputError} and unsupported
- * MVP variants with {@link UnsupportedLedgerEntryError}.
+ * Rejects non-canonical base64 or invalid XDR with {@link InvalidInputError}
+ * and unsupported MVP variants with {@link UnsupportedLedgerEntryError}.
  */
 export function decodeLedgerKeyBase64(keyBase64: string): DecodedLedgerKey {
-  const normalized = assertNonEmptyBase64(keyBase64, "LedgerKey");
-  let key: xdr.LedgerKey;
-  try {
-    key = xdr.LedgerKey.fromXdr(normalized, "base64");
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new InvalidInputError(`Invalid LedgerKey XDR: ${detail}`);
-  }
+  const key = parseLedgerKeyBase64(keyBase64, "LedgerKey");
 
-  switch (key.type) {
-    case "account":
-      return {
-        type: "account",
-        accountId: encodePublicKeyXdr(key.value.accountId),
-      };
-    case "trustline":
-      return {
-        type: "trustline",
-        accountId: encodePublicKeyXdr(key.value.accountId),
-        asset: decodeTrustlineAssetXdr(key.value.asset),
-      };
-    case "contractData":
-      return {
-        type: "contractData",
-        contractId: Address.fromScAddress(key.value.contract).toString(),
-        durability: decodeDurabilityXdr(key.value.durability),
-        keyType: key.value.key.type,
-        keyXdr: key.value.key.toXdr("base64"),
-      };
-    default:
-      throw new UnsupportedLedgerEntryError(key.type);
+  try {
+    switch (key.type) {
+      case "account":
+        return {
+          type: "account",
+          accountId: encodePublicKeyXdr(key.value.accountId),
+        };
+      case "trustline":
+        return {
+          type: "trustline",
+          accountId: encodePublicKeyXdr(key.value.accountId),
+          asset: decodeTrustlineAssetXdr(key.value.asset),
+        };
+      case "contractData":
+        return {
+          type: "contractData",
+          contractId: Address.fromScAddress(key.value.contract).toString(),
+          durability: decodeDurabilityXdr(key.value.durability),
+          keyType: key.value.key.type,
+          keyXdr: key.value.key.toXdr("base64"),
+        };
+      default:
+        throw new UnsupportedLedgerEntryError(key.type);
+    }
+  } catch (error) {
+    throw wrapDecodeError("LedgerKey", error);
   }
 }
 
@@ -384,34 +451,42 @@ export function decodeLedgerKeyBase64(keyBase64: string): DecodedLedgerKey {
  * Internal SDK-typed decoder converting `xdr.AccountEntry` to {@link DecodedAccountEntry}.
  */
 export function decodeAccountEntryXdr(entry: xdr.AccountEntry): DecodedAccountEntry {
-  const thresholdBytes = entry.thresholds.toBytes();
-  const [masterWeight = 0, low = 0, medium = 0, high = 0] = thresholdBytes;
+  try {
+    const thresholdBytes = entry.thresholds.toBytes();
+    const [masterWeight = 0, low = 0, medium = 0, high = 0] = thresholdBytes;
 
-  return {
-    type: "account",
-    accountId: encodePublicKeyXdr(entry.accountId),
-    balanceStroops: entry.balance.toString(),
-    sequence: entry.seqNum.toString(),
-    numSubEntries: entry.numSubEntries,
-    flags: entry.flags,
-    homeDomain: entry.homeDomain.toString(),
-    thresholds: { masterWeight, low, medium, high },
-    signers: entry.signers.map(decodeSignerXdr),
-  };
+    return {
+      type: "account",
+      accountId: encodePublicKeyXdr(entry.accountId),
+      balanceStroops: entry.balance.toString(),
+      sequence: entry.seqNum.toString(),
+      numSubEntries: entry.numSubEntries,
+      flags: entry.flags,
+      homeDomain: entry.homeDomain.toString(),
+      thresholds: { masterWeight, low, medium, high },
+      signers: entry.signers.map(decodeSignerXdr),
+    };
+  } catch (error) {
+    throw wrapDecodeError("AccountEntry", error);
+  }
 }
 
 /**
  * Internal SDK-typed decoder converting `xdr.TrustLineEntry` to {@link DecodedTrustlineEntry}.
  */
 export function decodeTrustlineEntryXdr(entry: xdr.TrustLineEntry): DecodedTrustlineEntry {
-  return {
-    type: "trustline",
-    accountId: encodePublicKeyXdr(entry.accountId),
-    asset: decodeTrustlineAssetXdr(entry.asset),
-    balanceStroops: entry.balance.toString(),
-    limitStroops: entry.limit.toString(),
-    flags: entry.flags,
-  };
+  try {
+    return {
+      type: "trustline",
+      accountId: encodePublicKeyXdr(entry.accountId),
+      asset: decodeTrustlineAssetXdr(entry.asset),
+      balanceStroops: entry.balance.toString(),
+      limitStroops: entry.limit.toString(),
+      flags: entry.flags,
+    };
+  } catch (error) {
+    throw wrapDecodeError("TrustLineEntry", error);
+  }
 }
 
 /**
@@ -420,24 +495,28 @@ export function decodeTrustlineEntryXdr(entry: xdr.TrustLineEntry): DecodedTrust
 export function decodeContractDataEntryXdr(
   entry: xdr.ContractDataEntry,
 ): DecodedContractDataEntry {
-  const contractId = Address.fromScAddress(entry.contract).toString();
-  const base: DecodedContractDataEntry = {
-    type: "contractData",
-    contractId,
-    durability: decodeDurabilityXdr(entry.durability),
-    keyType: entry.key.type,
-    keyXdr: entry.key.toXdr("base64"),
-    valType: entry.val.type,
-    valXdr: entry.val.toXdr("base64"),
-    ...(entry.val.type === "scvContractInstance"
-      ? {
-          instance: {
-            executable: decodeContractExecutableXdr(entry.val.value.executable),
-          },
-        }
-      : {}),
-  };
-  return base;
+  try {
+    const contractId = Address.fromScAddress(entry.contract).toString();
+    const base: DecodedContractDataEntry = {
+      type: "contractData",
+      contractId,
+      durability: decodeDurabilityXdr(entry.durability),
+      keyType: entry.key.type,
+      keyXdr: entry.key.toXdr("base64"),
+      valType: entry.val.type,
+      valXdr: entry.val.toXdr("base64"),
+      ...(entry.val.type === "scvContractInstance"
+        ? {
+            instance: {
+              executable: decodeContractExecutableXdr(entry.val.value.executable),
+            },
+          }
+        : {}),
+    };
+    return base;
+  } catch (error) {
+    throw wrapDecodeError("ContractDataEntry", error);
+  }
 }
 
 /**
@@ -445,31 +524,34 @@ export function decodeContractDataEntryXdr(
  * Throws {@link UnsupportedLedgerEntryError} for non-MVP entry types.
  */
 export function decodeLedgerEntryDataXdr(data: xdr.LedgerEntryData): DecodedLedgerEntryData {
-  switch (data.type) {
-    case "account":
-      return decodeAccountEntryXdr(data.value);
-    case "trustline":
-      return decodeTrustlineEntryXdr(data.value);
-    case "contractData":
-      return decodeContractDataEntryXdr(data.value);
-    default:
-      throw new UnsupportedLedgerEntryError(data.type);
+  try {
+    switch (data.type) {
+      case "account":
+        return decodeAccountEntryXdr(data.value);
+      case "trustline":
+        return decodeTrustlineEntryXdr(data.value);
+      case "contractData":
+        return decodeContractDataEntryXdr(data.value);
+      default:
+        throw new UnsupportedLedgerEntryError(data.type);
+    }
+  } catch (error) {
+    throw wrapDecodeError("LedgerEntryData", error);
   }
 }
 
 /**
  * Decodes a base64-encoded `LedgerEntryData` XDR string into a typed MVP domain DTO.
- * Rejects malformed base64/XDR with {@link InvalidInputError} and unsupported
- * variants with {@link UnsupportedLedgerEntryError}.
+ * Rejects non-canonical base64 or invalid XDR with {@link InvalidInputError} and
+ * unsupported variants with {@link UnsupportedLedgerEntryError}.
  */
 export function decodeLedgerEntryDataBase64(entryBase64: string): DecodedLedgerEntryData {
-  const normalized = assertNonEmptyBase64(entryBase64, "LedgerEntryData");
+  const canonical = assertCanonicalBase64(entryBase64, "LedgerEntryData");
   let data: xdr.LedgerEntryData;
   try {
-    data = xdr.LedgerEntryData.fromXdr(normalized, "base64");
+    data = xdr.LedgerEntryData.fromXdr(canonical, "base64");
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new InvalidInputError(`Invalid LedgerEntryData XDR: ${detail}`);
+    throw wrapDecodeError("LedgerEntryData", error);
   }
   return decodeLedgerEntryDataXdr(data);
 }

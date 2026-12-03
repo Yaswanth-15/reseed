@@ -12,7 +12,26 @@ import {
   decodeLedgerEntryDataBase64,
   decodeLedgerKeyBase64,
   decodeTrustlineEntryBase64,
+  type ContractDataDurability,
+  type ContractDataKeyInput,
+  type IssuedAssetRef,
 } from "../src/index.js";
+
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function flipNonZeroPaddingBits(canonicalBase64: string): string {
+  if (canonicalBase64.endsWith("==")) {
+    const idx = BASE64_ALPHABET.indexOf(canonicalBase64.charAt(canonicalBase64.length - 3));
+    const corrupted = BASE64_ALPHABET.charAt(idx ^ 1);
+    return `${canonicalBase64.slice(0, -3)}${corrupted}==`;
+  }
+  if (canonicalBase64.endsWith("=")) {
+    const idx = BASE64_ALPHABET.indexOf(canonicalBase64.charAt(canonicalBase64.length - 2));
+    const corrupted = BASE64_ALPHABET.charAt(idx ^ 1);
+    return `${canonicalBase64.slice(0, -2)}${corrupted}=`;
+  }
+  throw new Error("Expected padded canonical base64 fixture.");
+}
 
 // Test-only keypair and contract helpers (ephemeral, never funded or committed).
 function createTestContractId(seedByte: number): string {
@@ -179,12 +198,180 @@ describe("packages/stellar XDR LedgerKey builders and decoder", () => {
     ).toThrow(InvalidInputError);
   });
 
-  it("rejects malformed base64, truncated XDR, and trailing-byte XDR", () => {
-    // Test-only ephemeral keypair.
-    const validKeyBytes = Buffer.from(
-      buildAccountLedgerKeyBase64(Keypair.random().publicKey()),
-      "base64",
-    );
+  it("validates runtime durability and rejects malformed inputs with sanitized InvalidInputError", () => {
+    // Test-only ephemeral keypair, secret seed, and contract ID.
+    const kp = Keypair.random();
+    const secret = kp.secret();
+    const contractId = createTestContractId(2);
+    const validScValB64 = xdr.ScVal.scvU32(42).toXdr("base64");
+
+    for (const badDurability of [
+      "invalid",
+      "PERSISTENT",
+      "Temporary",
+      "",
+      undefined,
+      null,
+      123,
+    ]) {
+      expect(() =>
+        buildContractDataLedgerKeyBase64(contractId, {
+          kind: "symbol",
+          symbol: "Admin",
+          durability: badDurability as ContractDataDurability,
+        }),
+      ).toThrow(InvalidInputError);
+
+      expect(() =>
+        buildContractDataLedgerKeyBase64(contractId, {
+          kind: "rawKeyXdr",
+          keyScValBase64: validScValB64,
+          durability: badDurability as ContractDataDurability,
+        }),
+      ).toThrow(InvalidInputError);
+    }
+
+    expect(() =>
+      buildContractDataLedgerKeyBase64(contractId, { kind: "unknown" } as unknown as ContractDataKeyInput),
+    ).toThrow(InvalidInputError);
+    expect(() =>
+      buildContractDataLedgerKeyBase64(contractId, null as unknown as ContractDataKeyInput),
+    ).toThrow(InvalidInputError);
+    expect(() =>
+      buildTrustlineLedgerKeyBase64(kp.publicKey(), { type: "native" } as unknown as IssuedAssetRef),
+    ).toThrow(InvalidInputError);
+
+    const maliciousMalformedInputs = [
+      secret,
+      `Bearer ${secret}`,
+      `https://user:${secret}@rpc.example.org?token=${secret}`,
+    ];
+    for (const bad of maliciousMalformedInputs) {
+      for (const fn of [
+        () => buildAccountLedgerKeyBase64(bad),
+        () => buildContractInstanceLedgerKeyBase64(bad),
+        () =>
+          buildTrustlineLedgerKeyBase64(kp.publicKey(), {
+            type: "issued",
+            code: bad,
+            issuer: kp.publicKey(),
+          }),
+        () =>
+          buildContractDataLedgerKeyBase64(contractId, {
+            kind: "rawKeyXdr",
+            keyScValBase64: bad,
+            durability: "persistent",
+          }),
+        () => decodeLedgerKeyBase64(bad),
+        () => decodeLedgerEntryDataBase64(bad),
+        () => decodeAccountEntryBase64(bad),
+        () => decodeTrustlineEntryBase64(bad),
+        () => decodeContractDataEntryBase64(bad),
+      ]) {
+        let caught: unknown;
+        try {
+          fn();
+        } catch (error) {
+          caught = error;
+        }
+        expect(caught).toBeInstanceOf(InvalidInputError);
+        const err = caught as InvalidInputError;
+        expect(err.message).not.toContain(secret);
+        expect(err.cause).toBeUndefined();
+      }
+    }
+  });
+
+  it("rejects non-canonical Base64, malformed base64, truncated XDR, and trailing-byte XDR", () => {
+    // Test-only ephemeral keypair and contract ID.
+    const kp = Keypair.random();
+    const contractId = createTestContractId(3);
+    const validKeyB64 = buildAccountLedgerKeyBase64(kp.publicKey());
+    const validKeyBytes = Buffer.from(validKeyB64, "base64");
+    const validScValB64 = xdr.ScVal.scvU32(42).toXdr("base64"); // 8 bytes -> single "=" padding
+    const validAccountEntryB64 = xdr.LedgerEntryData.account(
+      new xdr.AccountEntry({
+        accountId: kp.xdrPublicKey(),
+        balance: 100n,
+        seqNum: 1n,
+        numSubEntries: 0,
+        inflationDest: null,
+        flags: 0,
+        homeDomain: "",
+        thresholds: Buffer.from([1, 0, 0, 0]),
+        signers: [],
+        ext: xdr.AccountEntryExt.v0(),
+      }),
+    ).toXdr("base64");
+    const validTrustlineEntryB64 = xdr.LedgerEntryData.trustline(
+      new xdr.TrustLineEntry({
+        accountId: kp.xdrPublicKey(),
+        asset: xdr.TrustLineAsset.assetTypeNative(),
+        balance: 0n,
+        limit: 100n,
+        flags: 0,
+        ext: xdr.TrustLineEntryExt.v0(),
+      }),
+    ).toXdr("base64");
+    const validContractEntryB64 = xdr.LedgerEntryData.contractData(
+      new xdr.ContractDataEntry({
+        ext: xdr.ExtensionPoint.v0(),
+        contract: Address.fromString(contractId).toScAddress(),
+        key: xdr.ScVal.scvSymbol("k"),
+        durability: xdr.ContractDataDurability.persistent,
+        val: xdr.ScVal.scvU32(1),
+      }),
+    ).toXdr("base64");
+
+    const nonCanonicalCasesFor = (canonical: string): string[] => {
+      const urlSafe = canonical.replace(/\+/g, "-").replace(/\//g, "_");
+      const urlSafeTarget = urlSafe === canonical ? `${canonical.slice(0, -2)}-_` : urlSafe;
+      const cases = [
+        ` ${canonical}`,
+        `${canonical}\n`,
+        `${canonical.slice(0, 4)} ${canonical.slice(4)}`,
+        `${canonical}=`,
+        `${canonical.slice(0, -1)}===`,
+        urlSafeTarget,
+      ];
+      if (canonical.endsWith("=")) {
+        cases.push(canonical.replace(/=+$/, ""));
+        cases.push(flipNonZeroPaddingBits(canonical));
+      }
+      return cases;
+    };
+
+    for (const bad of nonCanonicalCasesFor(validKeyB64)) {
+      expect(() => decodeLedgerKeyBase64(bad)).toThrow(InvalidInputError);
+    }
+    for (const bad of nonCanonicalCasesFor(validScValB64)) {
+      expect(() =>
+        buildContractDataLedgerKeyBase64(contractId, {
+          kind: "rawKeyXdr",
+          keyScValBase64: bad,
+          durability: "persistent",
+        }),
+      ).toThrow(InvalidInputError);
+    }
+    for (const bad of nonCanonicalCasesFor(validAccountEntryB64)) {
+      expect(() => decodeLedgerEntryDataBase64(bad)).toThrow(InvalidInputError);
+      expect(() => decodeAccountEntryBase64(bad)).toThrow(InvalidInputError);
+    }
+    for (const bad of nonCanonicalCasesFor(validTrustlineEntryB64)) {
+      expect(() => decodeTrustlineEntryBase64(bad)).toThrow(InvalidInputError);
+    }
+    for (const bad of nonCanonicalCasesFor(validContractEntryB64)) {
+      expect(() => decodeContractDataEntryBase64(bad)).toThrow(InvalidInputError);
+    }
+
+    // Confirm flipNonZeroPaddingBits handles both "==" and "=" even when payload size is exact 3-byte multiple.
+    const twoPadB64 = Buffer.from([1, 2, 3, 4]).toString("base64");
+    const onePadB64 = Buffer.from([1, 2]).toString("base64");
+    for (const bad of [flipNonZeroPaddingBits(twoPadB64), flipNonZeroPaddingBits(onePadB64)]) {
+      expect(() => decodeLedgerKeyBase64(bad)).toThrow(InvalidInputError);
+      expect(() => decodeLedgerEntryDataBase64(bad)).toThrow(InvalidInputError);
+    }
+
     const truncated = validKeyBytes.subarray(0, 8).toString("base64");
     const trailingBytes = Buffer.concat([validKeyBytes, Buffer.from([0x01, 0x02])]).toString(
       "base64",
@@ -602,5 +789,23 @@ describe("packages/stellar XDR LedgerEntryData decoders", () => {
     expect(() => decodeAccountEntryBase64(trustlineB64)).toThrow(UnsupportedLedgerEntryError);
     expect(() => decodeTrustlineEntryBase64(accountB64)).toThrow(UnsupportedLedgerEntryError);
     expect(() => decodeContractDataEntryBase64(accountB64)).toThrow(UnsupportedLedgerEntryError);
+
+    // Corrupted inner TrustLine asset code (all NUL bytes) must raise InvalidInputError, not raw SDK Error.
+    const badAssetTrustlineB64 = xdr.LedgerEntryData.trustline(
+      new xdr.TrustLineEntry({
+        accountId: kp.xdrPublicKey(),
+        asset: xdr.TrustLineAsset.assetTypeCreditAlphanum4(
+          new xdr.AlphaNum4({
+            assetCode: Buffer.alloc(4, 0),
+            issuer: kp.xdrPublicKey(),
+          }),
+        ),
+        balance: 0n,
+        limit: 100n,
+        flags: 0,
+        ext: xdr.TrustLineEntryExt.v0(),
+      }),
+    ).toXdr("base64");
+    expect(() => decodeTrustlineEntryBase64(badAssetTrustlineB64)).toThrow(InvalidInputError);
   });
 });

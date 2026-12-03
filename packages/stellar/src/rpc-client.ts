@@ -1,5 +1,5 @@
 import { rpc, xdr } from "@stellar/stellar-sdk";
-import { InvalidInputError, RpcRequestError, StellarBoundaryError } from "./errors.js";
+import { RpcRequestError, StellarBoundaryError } from "./errors.js";
 import {
   assertNetworkPassphraseMatches,
   redactUrl,
@@ -14,6 +14,7 @@ import {
   decodeAccountEntryXdr,
   decodeContractDataEntryXdr,
   decodeTrustlineEntryXdr,
+  parseLedgerKeyBase64,
   type ContractDataKeyInput,
   type DecodedAccountEntry,
   type DecodedContractDataEntry,
@@ -310,15 +311,9 @@ export class StellarRpcClient {
       return { latestLedger: latest.sequence, entries: [] };
     }
 
-    const parsedKeys = keysBase64.map((rawKey, index) => {
-      try {
-        return xdr.LedgerKey.fromXdr(rawKey, "base64");
-      } catch {
-        throw new InvalidInputError(
-          `Invalid base64 LedgerKey XDR at index ${String(index)}.`,
-        );
-      }
-    });
+    const parsedKeys = keysBase64.map((rawKey, index) =>
+      parseLedgerKeyBase64(rawKey, `LedgerKey at index ${String(index)}`),
+    );
 
     let latestLedger = 0;
     const collected: RpcLedgerEntryBase64[] = [];

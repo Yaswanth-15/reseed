@@ -24,4 +24,4 @@ Sole `@stellar/stellar-sdk` encapsulation package for **Reseed** (pinned to `@st
 - **LedgerKey decoder:** `decodeLedgerKeyBase64` -> `DecodedLedgerKey`
 - **LedgerEntryData decoders:** `decodeLedgerEntryDataBase64`, `decodeAccountEntryBase64`, `decodeTrustlineEntryBase64`, `decodeContractDataEntryBase64`
 - **Domain DTOs (zero `@stellar/stellar-sdk` type leakage):** `IssuedAssetRef`, `ClassicAssetRef`, `ContractDataDurability`, `ContractDataKeyInput`, `DecodedAccountEntry`, `DecodedTrustlineEntry`, `DecodedContractDataEntry`, `DecodedContractInstance`, `DecodedContractExecutable`, `DecodedLedgerEntryData`, `DecodedLedgerKey`
-- Non-MVP entry variants (`offer`, `data`, `claimableBalance`, `liquidityPool`, `contractCode`, `configSetting`, `ttl`, `trustline:assetTypePoolShare`) throw `UnsupportedLedgerEntryError`; malformed base64/XDR throws `InvalidInputError`.
+- Non-MVP entry variants (`offer`, `data`, `claimableBalance`, `liquidityPool`, `contractCode`, `configSetting`, `ttl`, `trustline:assetTypePoolShare`) throw `UnsupportedLedgerEntryError`; non-canonical/malformed base64, invalid XDR, and invalid durability values throw sanitized `InvalidInputError`.
