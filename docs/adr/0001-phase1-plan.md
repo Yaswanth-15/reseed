@@ -1,6 +1,6 @@
 # ADR 0001: Phase 1 Architecture, Specifications & Implementation Plan
 
-- **Status:** Active (Task 1 in progress; Milestone 3 contract deployment gated on `AGENTS.md` clarification)
+- **Status:** Active (Option B approved: custom `.wasm` contract deployment excluded from Phase 1 MVP)
 - **Date:** 2026-12-03
 - **Governance:** Governed by [AGENTS.md](../../AGENTS.md)
 - **Phase 0 Baseline:** Preserves [0000-gap-memo.md](./0000-gap-memo.md) unmodified
@@ -12,11 +12,9 @@
 [AGENTS.md](../../AGENTS.md) lists **"Custom smart contracts"** as a non-goal. To avoid overriding `AGENTS.md` without explicit approval:
 
 1. **Task 1–6 & 8–10 scope** strictly covers workspace scaffolding, RPC client, base64 XDR decoders, mainnet refusal, deterministic key/salt/SAC derivation, Friendbot warmup, classic operations (`createAccount`, `setOptions`, `changeTrust`, `payment`), and SAC deployment (`Operation.createStellarAssetContract`). None of these author, bundle, or deploy custom smart contracts.
-2. **Governance Gate before Task 7 (Custom WASM Deployment & Initialization):**
-   - **Option A (Clarify `AGENTS.md` wording — requires explicit user approval):** Clarify the non-goal in `AGENTS.md` as *"Authoring, compiling, or shipping Reseed-owned custom smart contracts (e.g., on-chain factories/registries)"*, permitting protocol-native `uploadContractWasm` + `createCustomContract` (`CreateContractV2`) + `invokeContractFunction` for *user-supplied prebuilt `.wasm` fixtures*.
-   - **Option B (Strict Exclusion):** Keep custom `.wasm` contract deployment and initialization excluded from Phase 1 MVP, limiting MVP strictly to classic resources (accounts, signers/thresholds, issued assets, trustlines, distributions) plus Stellar Asset Contracts (SACs).
-
-Unless Option A is explicitly approved in `AGENTS.md`, **Reseed will follow Option B** and will not author or deploy custom smart contracts.
+2. **Decision — Option B Approved (Strict Exclusion):**
+   - Custom `.wasm` contract deployment and initialization are **excluded** from the Phase 1 MVP in accordance with [AGENTS.md](../../AGENTS.md).
+   - Phase 1 MVP covers classic resources (accounts, signers/thresholds, issued assets, trustlines, distributions) plus protocol-native Stellar Asset Contracts (SACs) only. Task 7 is **cancelled/excluded** from Phase 1.
 
 ---
 
@@ -102,7 +100,7 @@ In `@stellar/stellar-sdk@17.5.0`, `rpc.Server` (`lib/esm/rpc/server.d.ts`, `api.
   - `server.getLatestLedger()` — decodes `headerXdr` (`xdr.LedgerHeader`) and `metadataXdr` (`xdr.LedgerCloseMeta`).
 - **Low-level raw base64 XDR methods (`_*`):** `_getLedgerEntries`, `_getTransaction`, `_getLatestLedger`, `_simulateTransaction` return `Api.Raw*Response` containing raw base64 XDR strings (`key`, `xdr`, `envelopeXdr`, `resultXdr`, `resultMetaXdr`).
 - **RPC JSON view prohibition:** Stellar RPC's `xdrFormat: "json"` is **strictly forbidden** (enforced by ESLint; note `@stellar/stellar-sdk` itself documents in `parsers.d.ts:23-24` that `parseRawQueryEvents` throws on `xdrFormat: "json"`).
-- **Reseed Boundary Rule:** `packages/stellar` may consume `rpc.Server`'s SDK-parsed responses (which decode base64 XDR via `@stellar/stellar-sdk`) and/or explicitly decode `Raw*` base64 strings via `xdr.LedgerEntryData.fromXDR(b64, "base64")` / `parseRawLedgerEntries`. Plain domain DTOs (never raw XDR structs or RPC JSON views) cross into `packages/core`.
+- **Reseed Boundary Rule:** `packages/stellar` may consume `rpc.Server`'s SDK-parsed responses (which decode base64 XDR via `@stellar/stellar-sdk`) and/or explicitly decode `Raw*` base64 strings via `xdr.LedgerEntryData.fromXdr(b64, "base64")` / `parseRawLedgerEntries` (using v17 `.fromXdr` / `.toXdr`). Plain domain DTOs (never raw XDR structs or RPC JSON views) cross into `packages/core`.
 
 ### 4.2 Exact Verified SDK Methods
 
@@ -139,7 +137,7 @@ In `@stellar/stellar-sdk@17.5.0`, `rpc.Server` (`lib/esm/rpc/server.d.ts`, `api.
 4. **`feat(stellar): add reseed-kdf-v1 deterministic keypair, salt, contract ID, and SAC ID derivation`**
 5. **`feat(stellar): add Friendbot client with Quickstart 502/503 warmup retry and secret redaction`**
 6. **`feat(stellar): add classic RPC builders (createAccount, setOptions, changeTrust, payment) and SAC deployer`**
-7. *(Gated on Option A vs. Option B decision)* **`feat(stellar): add Soroban WASM upload, CreateContractV2, and invoke builders`**
+7. *(Cancelled — Option B)* Custom WASM contract deployment & initialization excluded from Phase 1 MVP.
 8. **`feat(core): define manifest schema, validation, and cross-resource reference resolver`**
 9. **`feat(core): implement DAG planner, ledger-as-truth reconciler, and reset detection`**
 10. **`feat(cli): implement validate, plan, seed, and verify commands with JSON output and exit codes`**
