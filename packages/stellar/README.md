@@ -8,7 +8,7 @@ Sole `@stellar/stellar-sdk` encapsulation package for **Reseed** (pinned to `@st
 - **Mainnet refusal:** Rejects `mainnet` / `pubnet` network names, `Networks.PUBLIC` / mainnet network ID hash, and mainnet-like RPC URLs.
 - **RPC only:** Wraps `@stellar/stellar-sdk` `rpc.Server` (`getHealth`, `getNetwork`, `getLatestLedger`, `getLedgerEntries`). Horizon endpoints and SDK imports are forbidden.
 - **Base64 XDR only:** Uses base64 XDR decoding via `@stellar/stellar-sdk`; `xdrFormat: "json"` is forbidden.
-- **Secret hygiene:** `StellarBoundaryError` and `redactUrl` strip `S...` secret seeds, URL userinfo, and query strings from surfaced errors and logs.
+- **Secret hygiene:** `StellarBoundaryError`, `sanitizeErrorMessage`, and `sanitizeErrorCause` strip `S...` secret seeds, Bearer tokens, URL userinfo, query strings, and raw HTTP client objects across both surfaced messages and nested `cause` chains.
 
 ## Public Surface (Task 2)
 

@@ -1,16 +1,115 @@
-const SECRET_SEED_PATTERN = /\bS[A-Z2-7]{55}\b/g;
+const SECRET_SEED_PATTERN = /(?<![A-Z2-7])S[A-Z2-7]{55}(?![A-Z2-7])/g;
+const BEARER_TOKEN_PATTERN = /(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi;
 const URL_CREDENTIALS_PATTERN = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+@)([^\s/?#]+)([^\s]*)/g;
 const URL_QUERY_OR_HASH_PATTERN = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s?#]+)[?#][^\s]*/g;
 
+const MAX_CAUSE_DEPTH = 5;
+
 /**
- * Redacts Stellar secret-seed-shaped tokens (`S...`), URL userinfo, and URL
- * query strings/fragments from untrusted error text before surfacing messages.
+ * Redacts Stellar secret-seed-shaped tokens (`S...`), Bearer tokens, URL
+ * userinfo, and URL query strings/fragments from untrusted error text before
+ * surfacing messages, stacks, or causes.
  */
 export function sanitizeErrorMessage(message: string): string {
   return message
     .replace(SECRET_SEED_PATTERN, "[REDACTED_SECRET]")
+    .replace(BEARER_TOKEN_PATTERN, "$1[REDACTED_TOKEN]")
     .replace(URL_CREDENTIALS_PATTERN, "$1[REDACTED_USER]@$3$4")
     .replace(URL_QUERY_OR_HASH_PATTERN, "$1");
+}
+
+function sanitizeScalarCode(code: unknown): string | number | undefined {
+  if (typeof code === "number" && Number.isFinite(code)) {
+    return code;
+  }
+  if (typeof code === "string" && code.length > 0 && code.length <= 64) {
+    return sanitizeErrorMessage(code);
+  }
+  return undefined;
+}
+
+/**
+ * Recursively sanitizes an unknown `ErrorOptions.cause` value so debugging
+ * metadata (error name, sanitized message, sanitized stack frames, safe error
+ * code, and bounded nested causes) is preserved without leaking secrets, URL
+ * credentials, or raw HTTP client objects (`config`, `request`, `response`).
+ */
+export function sanitizeErrorCause(
+  cause: unknown,
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet<object>(),
+): unknown {
+  if (cause === undefined || cause === null) {
+    return cause;
+  }
+  if (depth >= MAX_CAUSE_DEPTH) {
+    return "[TRUNCATED_CAUSE]";
+  }
+  if (typeof cause === "string") {
+    return sanitizeErrorMessage(cause);
+  }
+  if (typeof cause === "number" || typeof cause === "boolean") {
+    return cause;
+  }
+  if (typeof cause !== "object") {
+    return "[REDACTED_CAUSE]";
+  }
+
+  if (seen.has(cause)) {
+    return "[CYCLIC_CAUSE]";
+  }
+  seen.add(cause);
+
+  if (cause instanceof Error) {
+    const rawNestedCause = (cause as { cause?: unknown }).cause;
+    const sanitizedNested =
+      rawNestedCause !== undefined
+        ? sanitizeErrorCause(rawNestedCause, depth + 1, seen)
+        : undefined;
+    const sanitized = new Error(
+      sanitizeErrorMessage(cause.message),
+      sanitizedNested !== undefined ? { cause: sanitizedNested } : undefined,
+    );
+    sanitized.name = sanitizeErrorMessage(cause.name);
+    if (cause.stack !== undefined) {
+      sanitized.stack = sanitizeErrorMessage(cause.stack);
+    }
+    const rawCode = (cause as { code?: unknown }).code;
+    const safeCode = sanitizeScalarCode(rawCode);
+    if (safeCode !== undefined) {
+      (sanitized as Error & { code?: string | number }).code = safeCode;
+    }
+    return sanitized;
+  }
+
+  const record = cause as Record<string, unknown>;
+  if (typeof record["message"] === "string") {
+    const nested =
+      record["cause"] !== undefined
+        ? sanitizeErrorCause(record["cause"], depth + 1, seen)
+        : undefined;
+    const sanitized = new Error(
+      sanitizeErrorMessage(record["message"]),
+      nested !== undefined ? { cause: nested } : undefined,
+    );
+    if (typeof record["name"] === "string") {
+      sanitized.name = sanitizeErrorMessage(record["name"]);
+    }
+    const safeCode = sanitizeScalarCode(record["code"]);
+    if (safeCode !== undefined) {
+      (sanitized as Error & { code?: string | number }).code = safeCode;
+    }
+    return sanitized;
+  }
+
+  return "[REDACTED_OBJECT_CAUSE]";
+}
+
+function buildSanitizedErrorOptions(options?: ErrorOptions): ErrorOptions | undefined {
+  if (options === undefined || !("cause" in options) || options.cause === undefined) {
+    return undefined;
+  }
+  return { cause: sanitizeErrorCause(options.cause) };
 }
 
 /**
@@ -20,7 +119,7 @@ export class StellarBoundaryError extends Error {
   readonly code: string;
 
   constructor(code: string, message: string, options?: ErrorOptions) {
-    super(sanitizeErrorMessage(message), options);
+    super(sanitizeErrorMessage(message), buildSanitizedErrorOptions(options));
     this.name = new.target.name;
     this.code = code;
   }

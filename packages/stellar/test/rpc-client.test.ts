@@ -240,11 +240,20 @@ describe("packages/stellar StellarRpcClient", () => {
     }
 
     expect(caught).toBeInstanceOf(RpcRequestError);
-    const message = (caught as Error).message;
+    const rpcErr = caught as RpcRequestError;
+    const message = rpcErr.message;
     expect(message).not.toContain(fakeSecret);
     expect(message).not.toContain("pw");
     expect(message).not.toContain("key=abc");
     expect(message).toContain("[REDACTED_SECRET]");
+
+    expect(rpcErr.cause).toBeInstanceOf(Error);
+    const cause = rpcErr.cause as Error;
+    expect(cause.message).not.toContain(fakeSecret);
+    expect(cause.message).not.toContain("pw");
+    expect(cause.message).not.toContain("key=abc");
+    expect(cause.message).toContain("[REDACTED_SECRET]");
+    expect(cause.stack ?? "").not.toContain(fakeSecret);
   });
 
   it("exposes getLatestLedger DTO without leaking raw SDK XDR instances", async () => {

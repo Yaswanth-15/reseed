@@ -16,6 +16,7 @@ export {
   RpcRequestError,
   StellarBoundaryError,
   UnsupportedNetworkError,
+  sanitizeErrorCause,
   sanitizeErrorMessage,
 } from "./errors.js";
 export {
