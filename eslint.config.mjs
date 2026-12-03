@@ -1,0 +1,91 @@
+import js from "@eslint/js";
+import { defineConfig } from "eslint/config";
+import tseslint from "typescript-eslint";
+
+/**
+ * Governance & architecture ESLint rules for Reseed (AGENTS.md):
+ * - Wrap `@stellar/stellar-sdk` behind `packages/stellar`; no SDK imports outside it.
+ * - RPC only: disallow Horizon dependencies and Horizon endpoints.
+ * - Never depend on RPC JSON views (`xdrFormat: "json"`).
+ */
+export default defineConfig(
+  {
+    ignores: ["**/dist/**", "**/node_modules/**", "**/coverage/**"],
+  },
+  js.configs.recommended,
+  ...tseslint.configs.strictTypeChecked,
+  {
+    languageOptions: {
+      parserOptions: {
+        projectService: {
+          allowDefaultProject: ["eslint.config.mjs", "vitest.config.ts", "test/*.ts"],
+          defaultProject: "tsconfig.test.json",
+        },
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["@stellar/stellar-sdk", "@stellar/stellar-sdk/*"],
+              message:
+                "AGENTS.md: `@stellar/stellar-sdk` may only be imported inside `packages/stellar`.",
+            },
+            {
+              group: ["*horizon*", "*Horizon*"],
+              message: "AGENTS.md: Horizon dependencies are forbidden; use Stellar RPC only.",
+            },
+          ],
+        },
+      ],
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "ImportSpecifier[imported.name='Horizon'], MemberExpression[property.name='Horizon'], NewExpression[callee.property.name='Server'][callee.object.name='Horizon']",
+          message: "AGENTS.md: Horizon SDK usage is forbidden; use Stellar RPC only.",
+        },
+        {
+          selector: "Literal[value=/horizon(?:-testnet|-futurenet)?\\.stellar\\.org/i]",
+          message: "AGENTS.md: Horizon URLs are forbidden; use Stellar RPC endpoints only.",
+        },
+        {
+          selector: "Property[key.name='xdrFormat'][value.value='json']",
+          message: "AGENTS.md: Never depend on RPC JSON views; decode base64 XDR via the SDK.",
+        },
+      ],
+    },
+  },
+  {
+    files: ["packages/stellar/**/*.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            {
+              name: "@stellar/stellar-sdk",
+              importNames: ["Horizon"],
+              message: "AGENTS.md: Horizon SDK usage is forbidden; use Stellar RPC only.",
+            },
+          ],
+          patterns: [
+            {
+              group: ["@stellar/stellar-sdk/*horizon*", "*horizon*"],
+              message: "AGENTS.md: Horizon dependencies are forbidden; use Stellar RPC only.",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ["test/**/*.ts"],
+    rules: {
+      "no-restricted-syntax": "off",
+    },
+  },
+);
