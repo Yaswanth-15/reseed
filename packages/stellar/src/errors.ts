@@ -206,3 +206,28 @@ export class RpcRequestError extends StellarBoundaryError {
     this.operation = operation;
   }
 }
+
+export interface FriendbotErrorDetails {
+  readonly statusCode?: number;
+  readonly attempts: number;
+  readonly retryable?: boolean;
+}
+
+/**
+ * Thrown when a Friendbot funding request fails, times out, exhausts
+ * Quickstart warmup retries, or returns an unexpected response.
+ */
+export class FriendbotRequestError extends StellarBoundaryError {
+  readonly statusCode?: number;
+  readonly attempts: number;
+  readonly retryable: boolean;
+
+  constructor(message: string, details: FriendbotErrorDetails, options?: ErrorOptions) {
+    super("FRIENDBOT_REQUEST_FAILED", message, options);
+    if (details.statusCode !== undefined) {
+      this.statusCode = details.statusCode;
+    }
+    this.attempts = details.attempts;
+    this.retryable = details.retryable ?? false;
+  }
+}

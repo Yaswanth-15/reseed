@@ -9,6 +9,7 @@
 export const STELLAR_PACKAGE_BOUNDARY = "@reseed/stellar" as const;
 
 export {
+  FriendbotRequestError,
   InvalidInputError,
   InvalidRpcUrlError,
   MainnetRefusedError,
@@ -19,6 +20,7 @@ export {
   UnsupportedNetworkError,
   sanitizeErrorCause,
   sanitizeErrorMessage,
+  type FriendbotErrorDetails,
 } from "./errors.js";
 export {
   REFUSED_MAINNET_NETWORK_ID_HEX,
@@ -85,3 +87,19 @@ export {
   type DerivedContractSalt,
   type DerivedSacId,
 } from "./derivation.js";
+export {
+  DEFAULT_FRIENDBOT_BASE_DELAY_MS,
+  DEFAULT_FRIENDBOT_MAX_DELAY_MS,
+  DEFAULT_FRIENDBOT_TIMEOUT_MS,
+  DEFAULT_FRIENDBOT_URLS,
+  DEFAULT_QUICKSTART_FRIENDBOT_MAX_RETRIES,
+  FriendbotClient,
+  MAX_FRIENDBOT_DELAY_MS,
+  MAX_FRIENDBOT_RETRIES,
+  MAX_FRIENDBOT_TIMEOUT_MS,
+  computeBackoffDelayMs,
+  validateFriendbotUrl,
+  type FriendbotClientOptions,
+  type FriendbotFundingResult,
+  type FriendbotNetworkProvider,
+} from "./friendbot.js";
