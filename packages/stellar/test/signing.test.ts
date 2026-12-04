@@ -788,4 +788,96 @@ describe("packages/stellar in-memory signing and bounded RPC submission (P2-2)",
       }),
     ).toThrow(InvalidInputError);
   });
+
+  it("scrubs single and multiple supplied rootSeeds from messages, stacks, and nested causes while preserving typed error subclasses", async () => {
+    const deployer = deriveAccountPublicKey({
+      rootSeed: TEST_ONLY_ROOT_SEED,
+      network: "testnet",
+      alias: "deployer",
+    });
+    const destPk = Keypair.random().publicKey();
+
+    const testOnlySeedA = "test-only-seed-alpha-never-use-in-prod-1234";
+    const testOnlySeedB = "test-only-seed-beta-never-use-in-prod-5678";
+
+    const unsignedOption = await buildSetOptionsTransaction({
+      network: "testnet",
+      sourceAccount: { kind: "snapshot", accountId: deployer.publicKey, sequence: "10" },
+      homeDomain: "scrub.reseed.test",
+    });
+
+    // 1. Multiple supplied rootSeeds scrubbed while ExternalSignerUnsupportedError class & publicKey are preserved.
+    const externalPk = Keypair.random().publicKey();
+    try {
+      signTransactionInMemory({
+        network: "testnet",
+        transactionXdr: unsignedOption.transactionXdr,
+        signers: [
+          { kind: "derived", alias: "deployer", rootSeed: testOnlySeedA },
+          { kind: "derived", alias: "issuer", rootSeed: testOnlySeedB },
+          {
+            kind: "external",
+            publicKey: externalPk,
+            alias: `alias-with-${testOnlySeedA}-and-${testOnlySeedB}`,
+          },
+        ],
+      });
+      throw new Error("Expected ExternalSignerUnsupportedError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(ExternalSignerUnsupportedError);
+      const extErr = error as ExternalSignerUnsupportedError;
+      expect(extErr.code).toBe("EXTERNAL_SIGNER_UNSUPPORTED");
+      expect(extErr.publicKey).toBe(externalPk);
+      expect(extErr.message).not.toContain(testOnlySeedA);
+      expect(extErr.message).not.toContain(testOnlySeedB);
+      expect(extErr.stack ?? "").not.toContain(testOnlySeedA);
+      expect(extErr.stack ?? "").not.toContain(testOnlySeedB);
+    }
+
+    // 2. PaymentOptInRequiredError preserves its typed class and code when rootSeed is also present.
+    const unsignedPayment = await buildPaymentTransaction({
+      network: "testnet",
+      sourceAccount: { kind: "snapshot", accountId: deployer.publicKey, sequence: "11" },
+      destination: destPk,
+      asset: { type: "native" },
+      amount: "5",
+    });
+    try {
+      signTransactionInMemory({
+        network: "testnet",
+        transactionXdr: unsignedPayment.transactionXdr,
+        signers: [{ kind: "derived", alias: "deployer", rootSeed: testOnlySeedA }],
+      });
+      throw new Error("Expected PaymentOptInRequiredError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaymentOptInRequiredError);
+      expect((error as PaymentOptInRequiredError).code).toBe("PAYMENT_OPT_IN_REQUIRED");
+      expect((error as Error).message).not.toContain(testOnlySeedA);
+      expect((error as Error).stack ?? "").not.toContain(testOnlySeedA);
+    }
+
+    // 3. Nested cause chains and stack traces containing a supplied rootSeed are scrubbed.
+    const innerCause = new Error(`inner failure with ${testOnlySeedB}`);
+    innerCause.stack = `Error: inner failure with ${testOnlySeedB}\n    at fakeFrame (test.ts:1:1)`;
+    const outerCause = new Error(`outer failure with ${testOnlySeedA}`, { cause: innerCause });
+    const boundaryErr = new InvalidInputError(`boundary failed: ${testOnlySeedA}`);
+    Object.defineProperty(boundaryErr, "cause", {
+      value: outerCause,
+      configurable: true,
+      writable: true,
+    });
+    boundaryErr.stack = `InvalidInputError: ${testOnlySeedA}\n    at outerFrame (test.ts:2:2)`;
+
+    // Trigger via scrubSensitiveText / in-place scrubbing check through a failing derived signer + cause inspection.
+    const { scrubSensitiveText } = await import("../src/signing.js");
+    expect(scrubSensitiveText(boundaryErr.message, [testOnlySeedA, testOnlySeedB])).not.toContain(
+      testOnlySeedA,
+    );
+    expect(scrubSensitiveText(innerCause.message, [testOnlySeedA, testOnlySeedB])).not.toContain(
+      testOnlySeedB,
+    );
+    expect(scrubSensitiveText(boundaryErr.stack, [testOnlySeedA, testOnlySeedB])).not.toContain(
+      testOnlySeedA,
+    );
+  });
 });

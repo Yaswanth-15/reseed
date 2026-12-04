@@ -202,6 +202,84 @@ export function resolveValidatedNetworkPassphraseInternal(network: SupportedNetw
   return { network, passphrase };
 }
 
+function scrubCauseChain(
+  cause: unknown,
+  candidateSecrets: readonly string[],
+  depth = 0,
+  seen: WeakSet<object> = new WeakSet<object>(),
+): unknown {
+  if (cause === undefined || cause === null) {
+    return cause;
+  }
+  if (depth >= 5) {
+    return "[TRUNCATED_CAUSE]";
+  }
+  if (typeof cause === "string") {
+    return scrubSensitiveText(cause, candidateSecrets);
+  }
+  if (typeof cause === "number" || typeof cause === "boolean") {
+    return cause;
+  }
+  if (typeof cause !== "object") {
+    return "[REDACTED_CAUSE]";
+  }
+  if (seen.has(cause)) {
+    return "[CYCLIC_CAUSE]";
+  }
+  seen.add(cause);
+
+  if (cause instanceof Error) {
+    const rawNested = (cause as { cause?: unknown }).cause;
+    const scrubbedNested =
+      rawNested !== undefined
+        ? scrubCauseChain(rawNested, candidateSecrets, depth + 1, seen)
+        : undefined;
+    const scrubbed = new Error(
+      scrubSensitiveText(cause.message, candidateSecrets),
+      scrubbedNested !== undefined ? { cause: scrubbedNested } : undefined,
+    );
+    scrubbed.name = scrubSensitiveText(cause.name, candidateSecrets);
+    if (cause.stack !== undefined) {
+      scrubbed.stack = scrubSensitiveText(cause.stack, candidateSecrets);
+    }
+    return scrubbed;
+  }
+
+  return "[REDACTED_OBJECT_CAUSE]";
+}
+
+function scrubStellarBoundaryErrorInPlace(
+  error: StellarBoundaryError,
+  candidateSecrets: readonly string[],
+): StellarBoundaryError {
+  const scrubbedMessage = scrubSensitiveText(error.message, candidateSecrets);
+  if (scrubbedMessage !== error.message) {
+    Object.defineProperty(error, "message", {
+      value: scrubbedMessage,
+      configurable: true,
+      writable: true,
+    });
+  }
+  if (error.stack !== undefined) {
+    const scrubbedStack = scrubSensitiveText(error.stack, candidateSecrets);
+    if (scrubbedStack !== error.stack) {
+      Object.defineProperty(error, "stack", {
+        value: scrubbedStack,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  const rawCause = (error as { cause?: unknown }).cause;
+  if (rawCause !== undefined) {
+    Object.defineProperty(error, "cause", {
+      value: scrubCauseChain(rawCause, candidateSecrets),
+      configurable: true,
+      writable: true,
+    });
+  }
+  return error;
+}
 /**
  * Scrubs any explicitly supplied root seed values alongside default pattern
  * redaction so test/root seeds never appear in surfaced errors.
@@ -483,15 +561,15 @@ export function signTransactionInMemory(input: SignTransactionInput): SignedTran
     };
   } catch (error) {
     if (error instanceof StellarBoundaryError) {
-      const scrubbedMessage = scrubSensitiveText(error.message, candidateSecrets);
-      if (scrubbedMessage === error.message) {
-        throw error;
-      }
-      throw new StellarBoundaryError(error.code, scrubbedMessage);
+      throw scrubStellarBoundaryErrorInPlace(error, candidateSecrets);
     }
     const rawDetail = error instanceof Error ? error.message : String(error);
-    throw new InvalidInputError(
+    const wrapped = new InvalidInputError(
       `Failed to sign transaction in memory: ${scrubSensitiveText(rawDetail, candidateSecrets)}`,
     );
+    if (wrapped.stack !== undefined) {
+      wrapped.stack = scrubSensitiveText(wrapped.stack, candidateSecrets);
+    }
+    throw wrapped;
   }
 }
