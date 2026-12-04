@@ -1,0 +1,140 @@
+import type { SupportedNetwork } from "@reseed/stellar";
+
+/** Supported declarative Reseed manifest schema version. */
+export const RESEED_MANIFEST_VERSION = 1 as const;
+
+/** Stellar account authorization flag names permitted in manifests. */
+export const MANIFEST_ACCOUNT_FLAG_NAMES = [
+  "required",
+  "revocable",
+  "immutable",
+  "clawbackEnabled",
+] as const;
+
+export type ManifestAccountFlagName = (typeof MANIFEST_ACCOUNT_FLAG_NAMES)[number];
+
+/**
+ * Explicitly tagged test-only root entropy configuration (`reseed-kdf-v1`).
+ * Never read from environment variables or disk inside the schema layer.
+ */
+export type ManifestTestSeedConfig =
+  | {
+      readonly mode: "env";
+      readonly envVar: string;
+      readonly testOnly: true;
+    }
+  | {
+      readonly mode: "inlineTestSeed";
+      readonly value: string;
+      readonly testOnly: true;
+    };
+
+export type ManifestAccountFunding =
+  | {
+      readonly method: "friendbot";
+    }
+  | {
+      readonly method: "createAccount";
+      readonly from: string;
+      readonly startingBalance: string;
+    };
+
+export interface ManifestAccountThresholds {
+  readonly masterWeight?: number;
+  readonly low?: number;
+  readonly medium?: number;
+  readonly high?: number;
+}
+
+export type ManifestSigner =
+  | {
+      readonly type: "account";
+      readonly alias: string;
+      readonly weight: number;
+    }
+  | {
+      readonly type: "ed25519PublicKey";
+      readonly publicKey: string;
+      readonly weight: number;
+    }
+  | {
+      readonly type: "sha256Hash";
+      readonly hashHex: string;
+      readonly weight: number;
+    }
+  | {
+      readonly type: "preAuthTx";
+      readonly hashHex: string;
+      readonly weight: number;
+    }
+  | {
+      readonly type: "signedPayload";
+      readonly payloadStrKey: string;
+      readonly weight: number;
+    };
+
+export interface ManifestAccountOptions {
+  readonly inflationDest?: string;
+  readonly setFlags?: readonly ManifestAccountFlagName[];
+  readonly clearFlags?: readonly ManifestAccountFlagName[];
+  readonly thresholds?: ManifestAccountThresholds;
+  readonly homeDomain?: string;
+  readonly signers?: readonly ManifestSigner[];
+}
+
+export type ManifestAccount =
+  | {
+      readonly alias: string;
+      readonly source: "derived";
+      readonly funding?: ManifestAccountFunding;
+      readonly options?: ManifestAccountOptions;
+    }
+  | {
+      readonly alias: string;
+      readonly source: "external";
+      readonly publicKey: string;
+      readonly funding?: ManifestAccountFunding;
+      readonly options?: ManifestAccountOptions;
+    };
+
+export interface ManifestIssuedAsset {
+  readonly alias: string;
+  readonly code: string;
+  readonly issuer: string;
+}
+
+export interface ManifestTrustline {
+  readonly alias?: string;
+  readonly account: string;
+  readonly asset: string;
+  readonly limit?: string;
+}
+
+export interface ManifestPayment {
+  readonly alias?: string;
+  readonly from: string;
+  readonly to: string;
+  readonly asset: string;
+  readonly amount: string;
+}
+
+export interface ManifestSacDeclaration {
+  readonly alias?: string;
+  readonly asset: string;
+  readonly source?: string;
+}
+
+/**
+ * Validated, typed Phase 1 MVP Reseed manifest representing classic Stellar
+ * resources and protocol-native Stellar Asset Contracts (no custom WASM).
+ */
+export interface ReseedManifest {
+  readonly version: typeof RESEED_MANIFEST_VERSION;
+  readonly network: SupportedNetwork;
+  readonly seed?: ManifestTestSeedConfig;
+  readonly accounts: readonly ManifestAccount[];
+  readonly assets: readonly ManifestIssuedAsset[];
+  readonly trustlines: readonly ManifestTrustline[];
+  readonly payments: readonly ManifestPayment[];
+  readonly sacs: readonly ManifestSacDeclaration[];
+}
