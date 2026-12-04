@@ -83,7 +83,7 @@ export default defineConfig(
     },
   },
   {
-    files: ["test/**/*.ts", "packages/*/test/**/*.ts", "apps/*/test/**/*.ts", "vitest.config.ts"],
+    files: ["test/**/*.ts", "packages/*/test/**/*.ts", "apps/*/test/**/*.ts", "vitest.config.ts", "vitest.e2e.config.ts"],
     languageOptions: {
       parserOptions: {
         projectService: false,

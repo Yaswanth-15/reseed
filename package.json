@@ -16,6 +16,7 @@
     "typecheck": "tsc -b tsconfig.json && tsc -p tsconfig.test.json --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "check": "npm run typecheck && npm run lint && npm test"
   },
   "devDependencies": {
