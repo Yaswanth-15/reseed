@@ -4,7 +4,7 @@ Reseed is an open-source Stellar and Soroban developer tool built for `quickstar
 
 Reseed is an independent community project and is not affiliated with the Stellar Development Foundation.
 
-Status: Phase 1 MVP (`@reseed/stellar`, `@reseed/core`, `@reseed/cli`)
+Status: Phase 1 implementation in progress — final documentation and acceptance gates pending.
 
 ## Verification & Local Testing
 
