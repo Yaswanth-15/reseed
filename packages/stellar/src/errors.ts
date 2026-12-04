@@ -231,3 +231,19 @@ export class FriendbotRequestError extends StellarBoundaryError {
     this.retryable = details.retryable ?? false;
   }
 }
+
+/**
+ * Thrown when RPC source-account loading finds that the requested account does
+ * not exist on the target network ledger.
+ */
+export class SourceAccountNotFoundError extends StellarBoundaryError {
+  readonly network: string;
+
+  constructor(network: string) {
+    super(
+      "SOURCE_ACCOUNT_NOT_FOUND",
+      `Source account does not exist on ledger for network "${network}".`,
+    );
+    this.network = network;
+  }
+}
