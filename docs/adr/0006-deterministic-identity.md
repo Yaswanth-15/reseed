@@ -46,7 +46,8 @@ Phase 2 MUST preserve `reseed-kdf-v1` **byte-for-byte** as established in [ADR-0
 ### 3.1 Parameters and Domain Separation
 
 - **KDF identifier:** `reseed-kdf-v1`
-- **Algorithm:** HKDF-SHA256 (`hkdfSync("sha256", ikm, salt, info, 32)`)
+- **Algorithm:** HKDF-SHA256 (`hkdfSync("sha256", ikm, salt, info, 32)` with UTF-8 encoded `ikm`, `salt`, and `info`)
+- **Keypair construction (`packages/stellar`):** `Keypair.fromRawEd25519Seed(Buffer.from(derived32Bytes))`
 - **Supported networks:** `"quickstart" | "testnet" | "futurenet"` (the Stellar mainnet passphrase MUST be refused before derivation or signing)
 - **Alias constraint:** Matches `/^[a-z][a-z0-9-]{0,63}$/` (lowercase alphanumeric and hyphens, starting with `[a-z]`, 1 to 64 characters)
 - **Seed input validation:**
