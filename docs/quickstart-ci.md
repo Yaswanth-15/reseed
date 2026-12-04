@@ -1,0 +1,83 @@
+# Quickstart E2E & CI Guide
+
+This guide covers the disposable local Stellar Quickstart end-to-end (E2E) integration suite ([quickstart-reset-recovery.e2e.ts](../test/e2e/quickstart-reset-recovery.e2e.ts)), the Docker test harness ([quickstart-harness.ts](../test/e2e/quickstart-harness.ts)), and the GitHub Actions workflows ([ci.yml](../.github/workflows/ci.yml) and [e2e-quickstart.yml](../.github/workflows/e2e-quickstart.yml)).
+
+---
+
+## 1. Docker-Free Checks vs. Docker-Required E2E Tests
+
+Reseed intentionally isolates fast unit/governance tests from live Docker container tests:
+
+| Command | Config | Requires Docker | Scope |
+|---|---|---|---|
+| `npm run check` | [vitest.config.ts](../vitest.config.ts) | **No** | Runs `tsc -b tsconfig.json`, `tsc -p tsconfig.test.json --noEmit`, `eslint .`, and unit/governance suites (`14` test files / `112` tests). |
+| `npm run test:e2e` | [vitest.e2e.config.ts](../vitest.e2e.config.ts) | **Yes** | Runs `test/e2e/**/*.e2e.ts` against real disposable Stellar Quickstart containers (`1` test file / `4` tests). |
+
+Ordinary `npm run check` verifies strict TypeScript and ESLint boundaries across `test/e2e/**/*.ts` without starting containers, and unit-tests Quickstart image pinning rules via [quickstart-image-pinning.test.ts](../test/quickstart-image-pinning.test.ts).
+
+---
+
+## 2. Pinned Quickstart Container Image
+
+The E2E harness and CI workflow pin an immutable SHA-256 container digest (no unpinned `:latest` tag):
+
+```text
+docker.io/stellar/quickstart@sha256:d44068b0032099bb3722c95f5ded46b715393a1a977edc56512aea79b44e3f8b
+```
+
+- Override image via `RESEED_E2E_QUICKSTART_IMAGE` only with an explicitly versioned tag or `@sha256:<64-hex>` digest.
+- `validatePinnedQuickstartImage` in `test/e2e/quickstart-harness.ts` rejects empty/whitespace strings, `:latest` tags (including before `@sha256:`), untagged references that implicitly resolve to `:latest` (such as `docker.io/stellar/quickstart` or `localhost:5000/stellar/quickstart`), and malformed digests before `docker run` is called.
+
+---
+
+## 3. Running E2E Tests Locally
+
+### Prerequisites
+
+- Node.js `>= 22.12.0`
+- Running Docker daemon (container startup requires `--local --enable rpc` Quickstart image access)
+
+### Build & Execute
+
+```bash
+npm ci
+npm run build
+npm run test:e2e
+```
+
+Wait for `npm run build` first because the E2E suite invokes the compiled CLI entrypoint (`apps/cli/dist/bin.js`) in real child processes.
+
+---
+
+## 4. Container Isolation, Readiness & Cleanup
+
+1. **Dynamic loopback binding:** Each `startDisposableQuickstart()` call binds Docker port `8000` to an ephemeral `127.0.0.1:<port>` loopback port with a unique container name (`reseed-qs-<label>-<hex>`).
+2. **Bounded readiness polling:** `waitForReady()` polls `StellarRpcClient.verifyReady()` (`getHealth` + `getNetwork` passphrase verification against `Networks.STANDALONE`) and `getLatestLedger()` every `1_000ms` with a `120_000ms` timeout (no blind static startup sleeps).
+3. **Guaranteed teardown:** `afterAll` calls `docker rm -f` on every tracked container and deletes all temporary workspaces even when assertions fail or time out.
+4. **Destructive test safety:** Quickstart is the **only** network used for container resets. Testnet and Futurenet are never targeted by destructive reset tests, and mainnet is refused everywhere.
+
+---
+
+## 5. E2E Scenarios Covered
+
+1. **Scenario 1 — Initial Setup & Phase 1 Limits:**
+   - Validates and plans a Friendbot manifest offline (`reseed validate`, `reseed plan`), observes initial `missing` accounts via `reseed verify`, previews `reseed seed --dry-run`, executes live Friendbot funding with Quickstart HTTP `502`/`503` warmup handling, verifies ledger accounts via `StellarRpcClient.getAccountEntry`, and verifies unsigned `TransactionEnvelope` generation + `UNSUPPORTED_EXECUTION` (exit `7`) on multi-layer classic/SAC manifests.
+2. **Scenario 2 — Idempotency:**
+   - Repeats `reseed seed` on already-funded accounts, asserting `friendbotExecutions: []`, exit `0`, and identical pre/post ledger account entries.
+3. **Scenarios 3 & 4 — Quickstart Reset Detection & Deterministic Recovery:**
+   - Advances Container 1 to `ledgerSequence >= 20`, atomically writes a baseline checkpoint (`--write-checkpoint`), destroys Container 1, and starts fresh genesis Container 2.
+   - Verifies `reseed verify --checkpoint baseline.json --write-checkpoint baseline.json` returns `RESET_DETECTED` (`6`), emits `CHECKPOINT_WRITE_SKIPPED`, leaves the existing baseline checkpoint file byte-for-byte intact, and confirms `reseed seed --checkpoint` aborts safely (`exit 6`).
+   - Reconciles and re-seeds Container 2 cleanly (`reseed seed --write-checkpoint recovered.json`), proving deterministic `G...` addresses survive a full ledger wipe and re-verification returns `not_detected` (`exit 0`).
+4. **Scenario 5 — Failure & Secret Redaction Safety:**
+   - Tests unreachable RPC (`exit 4`), unreachable Friendbot (`exit 4`), malformed checkpoint JSON (`exit 4`), skipping `--write-checkpoint` on unverifiable `payments[]` (`exit 5` + `CHECKPOINT_WRITE_SKIPPED`), inconclusive lag-regression classification (`SEQUENCE_REGRESSION_POSSIBLE_LAG`), and secret redaction across human (`stderr`) and `--json` (`stdout`) output.
+
+---
+
+## 6. CI Workflows
+
+- **[.github/workflows/ci.yml](../.github/workflows/ci.yml):** Runs on every `push` to `main` and every `pull_request` (`Typecheck, Lint, Build, and Test` -> `npm run check`, Docker-free).
+- **[.github/workflows/e2e-quickstart.yml](../.github/workflows/e2e-quickstart.yml):** Dedicated `Disposable Quickstart E2E` job (`timeout-minutes: 15`) running on `ubuntu-latest`:
+  1. Checks out repo, sets up Node `22`, runs `npm ci` and `npm run build`.
+  2. Pulls pinned `$RESEED_E2E_QUICKSTART_IMAGE`.
+  3. Executes `npm run test:e2e` (`timeout-minutes: 10`).
+  4. Runs `if: always()` cleanup removing any lingering `reseed-qs-*` Docker containers.

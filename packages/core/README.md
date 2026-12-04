@@ -80,4 +80,9 @@ Produces deterministic `ManifestDiagnostic` entries for `[schema:UNSUPPORTED_VER
 
 - Custom smart contracts / `.wasm` deployment and initialization
 - Mainnet support and Horizon APIs
-- Transaction signing, submission, and CLI commands (deferred to Tasks 10–11)
+- Transaction signing and RPC transaction submission (not yet implemented in `@reseed/stellar` or `@reseed/cli`)
+
+## Detailed Documentation
+
+- [Manifest Specification](../../docs/manifest-specification.md)
+- [CLI Usage Guide](../../docs/cli-usage.md)
