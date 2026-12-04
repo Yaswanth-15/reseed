@@ -60,3 +60,9 @@ reseed seed manifest.json --friendbot-url http://localhost:8000/friendbot --writ
 | `5` | `RECONCILIATION_MISMATCH` | Verification found `missing`, `drifted`, or `unknown` resources (including unverifiable payments) |
 | `6` | `RESET_DETECTED` | Conflicting history or suspected reset detected against `--checkpoint` |
 | `7` | `UNSUPPORTED_EXECUTION` | Live `seed` requires transaction signing and RPC submission not yet implemented in Phase 1 `@reseed/stellar` |
+
+## Detailed Documentation
+
+- [CLI Usage Guide](../../docs/cli-usage.md)
+- [Manifest Specification](../../docs/manifest-specification.md)
+- [Quickstart & CI Guide](../../docs/quickstart-ci.md)

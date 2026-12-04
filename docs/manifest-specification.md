@@ -1,0 +1,211 @@
+# Reseed Manifest Specification (`version: 1`)
+
+This document specifies the declarative JSON manifest format implemented by `@reseed/core` ([manifest.ts](../packages/core/src/manifest.ts), [schema.ts](../packages/core/src/schema.ts), [resolver.ts](../packages/core/src/resolver.ts), and [planner.ts](../packages/core/src/planner.ts)).
+
+---
+
+## 1. Overview & Supported Networks
+
+Reseed manifests are strict JSON documents (`version: 1`) describing classic Stellar fixtures and protocol-native Stellar Asset Contracts (SACs). Schema parsing never reads environment variables (`process.env`), files, or network endpoints, never coerces invalid types, and rejects unknown properties at every level.
+
+- **Supported networks (`network`):**
+  - `quickstart` — Local Docker Stellar Quickstart (`Networks.STANDALONE`)
+  - `testnet` — Stellar Testnet (`Networks.TESTNET`)
+  - `futurenet` — Stellar Futurenet (`Networks.FUTURENET`)
+- **Mainnet refusal:** `"mainnet"`, `"pubnet"`, `"public"`, mainnet passphrases, and mainnet network ID hashes (`7ac33997544e3175d266bd022439b22cdb16508c01163f26e5cb2a3e1045a979`) are explicitly refused (`MAINNET_REFUSED`).
+
+---
+
+## 2. Top-Level Structure
+
+Root JSON value must be a plain object containing only the following keys:
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `version` | integer literal `1` | Yes | Schema version (`RESEED_MANIFEST_VERSION`). |
+| `network` | `"quickstart" \| "testnet" \| "futurenet"` | Yes | Target non-mainnet Stellar network. |
+| `seed` | `ManifestTestSeedConfig` | Conditional | Test-only root entropy (`reseed-kdf-v1`). Required when any account uses `source: "derived"`. |
+| `accounts` | `ManifestAccount[]` | Yes | Non-empty array (`>= 1`) of declared Stellar accounts (`G...`). |
+| `assets` | `ManifestIssuedAsset[]` | No | Declared classic issued assets (defaults to `[]`). |
+| `trustlines` | `ManifestTrustline[]` | No | Declared issued-asset trustlines (defaults to `[]`). |
+| `payments` | `ManifestPayment[]` | No | Declared native XLM or issued-asset payments (defaults to `[]`). |
+| `sacs` | `ManifestSacDeclaration[]` | No | Declared protocol-native Stellar Asset Contracts (defaults to `[]`). |
+
+Unknown top-level or nested keys produce `[schema:UNKNOWN_FIELD]`.
+
+---
+
+## 3. Alias Rules & Global Namespace
+
+All resource `alias` fields (and resource references) must satisfy:
+
+- **Pattern:** `^[a-z][a-z0-9-]{0,63}$` (`RESEED_KDF_ALIAS_PATTERN`; lowercase ASCII letter followed by up to 63 lowercase letters, digits, or hyphens — `:` is disallowed so `reseed-kdf-v1` HKDF domain boundaries remain unambiguous).
+- **Reserved alias:** `"native"` cannot be declared as any account, asset, trustline, payment, or SAC alias (`INVALID_ALIAS`); `"native"` is reserved exclusively for native XLM references in `payments[].asset` and `sacs[].asset`.
+- **Global uniqueness:** Every declared alias (`accounts[].alias`, `assets[].alias`, optional `trustlines[].alias`, `payments[].alias`, `sacs[].alias`) shares a single manifest symbol table. Reusing an alias across the same or different resource kinds emits `DUPLICATE_ALIAS` and causes references to that alias to fail with `AMBIGUOUS_REFERENCE` instead of silently resolving to another resource type. Referencing a valid unambiguous alias of the wrong kind (for example, an asset alias where an account alias is expected) emits `WRONG_RESOURCE_TYPE`.
+
+---
+
+## 4. Field Reference
+
+### 4.1 `seed` (Test-Only Root Entropy)
+
+Used with deterministic HKDF-SHA256 derivation (`reseed-kdf-v1` inside `@reseed/stellar`) for `accounts[]` with `source: "derived"`. Both variants require literal `testOnly: true` (`false` or omitted fails validation):
+
+1. **`mode: "env"` (recommended):**
+   - `mode`: `"env"`
+   - `envVar`: string matching `^[A-Z][A-Z0-9_]{0,63}$` (environment variable read only at CLI execution time for `verify` / `seed`, never by `@reseed/core`).
+   - `testOnly`: literal boolean `true`
+2. **`mode: "inlineTestSeed"`:**
+   - `mode`: `"inlineTestSeed"`
+   - `value`: non-empty UTF-8 string with at least `16` UTF-8 bytes (`utf8ByteLength` measured via `TextEncoder`). Must not be whitespace-only or shaped like a Stellar secret seed (`^S[A-Z2-7]{55}$`, even with surrounding whitespace -> `SECRET_NOT_ALLOWED`).
+   - `testOnly`: literal boolean `true`
+
+### 4.2 `accounts[]`
+
+At least one account is required (`accounts.length >= 1`):
+
+- `alias` (required): valid alias string (`^[a-z][a-z0-9-]{0,63}$`, not `"native"`).
+- `source` (required):
+  - `"derived"`: derives an Ed25519 keypair in memory from `seed` + `(network, alias)` using `reseed-kdf-v1`. Requires `seed` to be present (`MISSING_SEED_CONFIG` otherwise). Does not accept `publicKey`.
+  - `"external"`: requires `publicKey`, a valid Stellar Ed25519 StrKey (`G...`). Rejects Stellar `S...` secret shapes (`SECRET_NOT_ALLOWED`).
+- `funding` (optional):
+  - `{ "method": "friendbot" }`
+  - `{ "method": "createAccount", "from": "<account-alias>", "startingBalance": "<decimal>" }` (`startingBalance` must be strictly `> 0`, canonical decimal string, max 7 decimals, `<= 922337203685.4775807`).
+- `options` (optional — at least one option key must be present when `options` is specified):
+  - `inflationDest`: declared account alias (cannot self-reference the same account/canonical identity).
+  - `setFlags`: array of unique strings from `"required" | "revocable" | "immutable" | "clawbackEnabled"`.
+  - `clearFlags`: array of unique strings from `"required" | "revocable" | "immutable" | "clawbackEnabled"`. Cannot overlap with `setFlags` (`OVERLAPPING_FLAGS`).
+  - `thresholds`: object specifying at least one of `masterWeight`, `low`, `medium`, `high` as integers in `0..255`.
+  - `homeDomain`: string with at most `32` UTF-8 bytes (`INVALID_HOME_DOMAIN`).
+  - `signers`: array of signer entries, each with `weight` (integer `0..255`; `0` removes the signer) and one of:
+    - `{ "type": "account", "alias": "<account-alias>", "weight": 0..255 }` (cannot self-reference)
+    - `{ "type": "ed25519PublicKey", "publicKey": "G...", "weight": 0..255 }` (cannot match account's own known public key)
+    - `{ "type": "sha256Hash", "hashHex": "<64 hex chars>", "weight": 0..255 }`
+    - `{ "type": "preAuthTx", "hashHex": "<64 hex chars>", "weight": 0..255 }`
+    - `{ "type": "signedPayload", "payloadStrKey": "P...", "weight": 0..255 }` (valid CRC16-verified Stellar signed payload StrKey, length `69..170`, 1–64 byte XDR payload).
+
+### 4.3 `assets[]`
+
+Declares classic issued Stellar assets (`AlphaNum4` or `AlphaNum12`):
+
+- `alias` (required): valid asset alias string.
+- `code` (required): ASCII alphanumeric string of 1–12 characters (`^[A-Za-z0-9]{1,12}$`).
+- `issuer` (required): alias referencing a declared account (`accounts[].alias`).
+
+Canonical asset identities (`<CODE>@<issuerIdentity>`) must be unique across `assets[]` (`DUPLICATE_ASSET_IDENTITY`), using `account:<G...>` when the issuer public key is known (`external` or `inlineTestSeed`) or `derived:<network>:<alias>` for `env` seeds.
+
+### 4.4 `trustlines[]`
+
+- `alias` (optional): valid unique alias.
+- `account` (required): declared holder account alias. Cannot resolve to the asset's issuer (`SELF_REFERENCE`).
+- `asset` (required): declared issued asset alias (`"native"` is rejected with `INVALID_ENUM`).
+- `limit` (optional): non-negative decimal string (`>= 0`, max 7 decimals, `<= 922337203685.4775807`). `"0"` models removing a zero-balance trustline via `changeTrust(limit=0)`. Defaults to protocol maximum int64 stroops (`922337203685.4775807`) when omitted.
+
+Canonical `(holderIdentity, assetIdentity)` pairs must be unique across `trustlines[]` (`DUPLICATE_TRUSTLINE`).
+
+### 4.5 `payments[]`
+
+- `alias` (optional): valid unique alias.
+- `from` (required): declared sender account alias.
+- `to` (required): declared recipient account alias (must differ in alias and canonical identity from `from`, otherwise `SELF_REFERENCE`).
+- `asset` (required): `"native"` (XLM) or declared issued asset alias.
+- `amount` (required): strictly positive canonical decimal string (`> 0`, max 7 decimals, `<= 922337203685.4775807`).
+
+### 4.6 `sacs[]`
+
+Declares protocol-native Stellar Asset Contracts only (custom `.wasm` contracts are excluded):
+
+- `alias` (optional): valid unique alias.
+- `asset` (required): `"native"` or declared issued asset alias. Canonical SAC targets must be unique across `sacs[]` (`DUPLICATE_SAC_ASSET`).
+- `source` (optional): declared deployer account alias (defaults to first manifest account if needed during unsigned transaction building).
+
+---
+
+## 5. Dependency Resolution & Deterministic Planning
+
+`buildExecutionPlan(resolved)` constructs a directed acyclic graph (DAG) with stable Kahn topological ordering (`(stageOrder, declarationIndex, id)`):
+
+1. **Account split (`account:<alias>` vs `account-options:<alias>`):** Account creation/funding and `setOptions` are separate nodes so mutual configurations (such as a funder adding a funded account as a secondary signer) do not create false cycles.
+2. **Stage tie-breaking order:** `account` (`0`) -> `accountOptions` (`1`) -> `asset` (`2`) -> `trustline` (`3`) -> `sac` (`4`) -> `payment` (`5`).
+3. **Issued-asset payment trustline prerequisites:** Before emitting a valid plan, every issued-asset payment requires active (`limit !== "0"`) trustlines declared in `trustlines[]` for any non-issuer sender (`payment.from`) and non-issuer recipient (`payment.to`); the asset's issuer account is exempt (`PLAN_MISSING_DEPENDENCY` if missing).
+4. **Cycle & missing dependency detection:** Cyclic funding graphs (e.g. `a` funded by `b` funded by `a`) fail cleanly with `PLAN_DEPENDENCY_CYCLE` and an ordered `cyclePath`; unresolved dependencies emit `PLAN_MISSING_DEPENDENCY`.
+
+---
+
+## 6. Examples
+
+### Valid Manifest (Derived Accounts + Classic Asset + Trustline + SAC)
+
+```json
+{
+  "version": 1,
+  "network": "quickstart",
+  "seed": {
+    "mode": "env",
+    "envVar": "RESEED_TEST_SEED",
+    "testOnly": true
+  },
+  "accounts": [
+    {
+      "alias": "deployer",
+      "source": "derived",
+      "funding": { "method": "friendbot" }
+    },
+    {
+      "alias": "issuer",
+      "source": "derived",
+      "funding": {
+        "method": "createAccount",
+        "from": "deployer",
+        "startingBalance": "25"
+      },
+      "options": {
+        "homeDomain": "reseed.local",
+        "setFlags": ["required"]
+      }
+    }
+  ],
+  "assets": [
+    { "alias": "usdc", "code": "USDC", "issuer": "issuer" }
+  ],
+  "trustlines": [
+    { "account": "deployer", "asset": "usdc", "limit": "1000.5" }
+  ],
+  "payments": [
+    { "from": "issuer", "to": "deployer", "asset": "usdc", "amount": "100" }
+  ],
+  "sacs": [
+    { "alias": "usdc-sac", "asset": "usdc", "source": "deployer" }
+  ]
+}
+```
+
+### Invalid Manifest & Diagnostics
+
+```json
+{
+  "version": 2,
+  "network": "mainnet",
+  "seed": {
+    "mode": "inlineTestSeed",
+    "value": "short",
+    "testOnly": false
+  },
+  "accounts": [
+    { "alias": "native", "source": "derived" }
+  ]
+}
+```
+
+Produces deterministic schema diagnostics (`UNSUPPORTED_VERSION`, `MAINNET_REFUSED`, `INVALID_SEED_CONFIG` on `seed.testOnly` and `seed.value`, and `INVALID_ALIAS` on `accounts[0].alias`). Secret-shaped inputs and raw `seed.value` strings are never echoed in error text or diagnostics.
+
+---
+
+## 7. Security Considerations & Current Limitations
+
+- **Secret hygiene:** Diagnostics and error constructors sanitize all output with `sanitizeErrorMessage`, stripping Stellar `S...` keys, Bearer tokens, URL credentials, and URL query strings.
+- **No floating-point money math:** Amounts and limits validate exact base-10 decimals and convert using `BigInt` stroops inside `@reseed/core` and `@reseed/stellar`.
+- **Execution limitations in Phase 1:**
+  - `payments[]` cannot be verified from Ledger-as-Truth `getAccountEntry` / `getTrustlineEntry` balances alone and are classified conservatively as `unknown` (`PAYMENT_UNVERIFIABLE`) during reconciliation.
+  - `account.options.inflationDest` is classified `unknown` (`UNOBSERVABLE_INFLATION_DEST`) because `@reseed/stellar`'s `DecodedAccountEntry` does not yet decode `inflationDest`.
+  - Custom smart contract (`.wasm`) deployment, Horizon APIs, transaction signing, and RPC transaction submission are excluded or unimplemented in the current Phase 1 codebase.

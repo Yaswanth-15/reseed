@@ -47,3 +47,8 @@ Sole `@stellar/stellar-sdk` encapsulation package for **Reseed** (pinned to `@st
 - **Unsigned-only lifecycle:** All builders output plain, SDK-free `UnsignedTransactionResult` (`signed: false`, `submitted: false`) with base64 `TransactionEnvelope` XDR (`tx.toXdr()`), explicit transaction `sourceAccount` vs optional `operationSource`, exact decimal-string precision via `BigInt` stroop validation (`parseStellarAmountString`, max 7 decimals, never floating-point), `feeStroops` (`100..4294967295`, default `"100"`), and `timeoutSeconds` (`0` = infinite, default `300`).
 - **Source account & sequence loading:** Accepts either an explicit `{ kind: "snapshot", accountId, sequence }` (`accountSequenceBefore`, incremented by `1` for `transactionSequence`) or `{ kind: "rpc", accountId, rpcClient }` loading via `StellarRpcClient.getAccountSummary` (RPC `getLedgerEntries`, never Horizon). Missing accounts throw `SourceAccountNotFoundError` and RPC errors propagate untouched.
 - **Explicit exclusions:** Does not sign transactions, submit (`sendTransaction`), simulate (`simulateTransaction`), poll transactions, deploy custom WASM, or invoke arbitrary contracts.
+
+## Detailed Documentation
+
+- [CLI Usage Guide](../../docs/cli-usage.md)
+- [Quickstart & CI Guide](../../docs/quickstart-ci.md)
