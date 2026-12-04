@@ -1,0 +1,777 @@
+import {
+  Account,
+  Asset,
+  AuthClawbackEnabledFlag,
+  AuthImmutableFlag,
+  AuthRequiredFlag,
+  AuthRevocableFlag,
+  BASE_FEE,
+  Operation,
+  StrKey,
+  TimeoutInfinite,
+  TransactionBuilder,
+  type xdr,
+} from "@stellar/stellar-sdk";
+import { deriveSacId } from "./derivation.js";
+import {
+  InvalidInputError,
+  SourceAccountNotFoundError,
+  UnsupportedNetworkError,
+} from "./errors.js";
+import {
+  assertNotMainnetPassphrase,
+  assertSupportedNetworkName,
+  getExpectedPassphrase,
+  type SupportedNetwork,
+} from "./networks.js";
+import type { RpcAccountSummary } from "./rpc-client.js";
+import {
+  assertRuntimeObject,
+  assertValidPublicKey,
+  toSdkAsset,
+  type ClassicAssetRef,
+  type IssuedAssetRef,
+} from "./xdr.js";
+
+/** Minimum Stellar protocol base fee per operation in stroops (`BASE_FEE = "100"`). */
+export const DEFAULT_BASE_FEE_STROOPS = BASE_FEE;
+
+/** Maximum total classic base fee supported by Stellar (`uint32` max in stroops). */
+export const MAX_TRANSACTION_FEE_STROOPS = 4_294_967_295;
+
+/** Default transaction timeout precondition in seconds (`300` = 5 minutes). */
+export const DEFAULT_TRANSACTION_TIMEOUT_SECONDS = 300;
+
+/** Upper bound for transaction timeout preconditions in seconds (365 days). */
+export const MAX_TRANSACTION_TIMEOUT_SECONDS = 31_536_000;
+
+/**
+ * Stellar account authorization flag bitmasks (`AccountFlags`).
+ *
+ * @see https://developers.stellar.org/docs/learn/encyclopedia/security/control-access-to-an-asset#control-access-to-an-asset-with-authorization-flags
+ */
+export const STELLAR_ACCOUNT_FLAGS = {
+  required: AuthRequiredFlag,
+  revocable: AuthRevocableFlag,
+  immutable: AuthImmutableFlag,
+  clawbackEnabled: AuthClawbackEnabledFlag,
+} as const;
+
+const MAX_ACCOUNT_FLAGS_MASK =
+  AuthRequiredFlag | AuthRevocableFlag | AuthImmutableFlag | AuthClawbackEnabledFlag;
+
+const MIN_FEE_STROOPS = 100n;
+const MAX_FEE_STROOPS = BigInt(MAX_TRANSACTION_FEE_STROOPS);
+const STROOPS_PER_UNIT = 10_000_000n;
+const MAX_INT64_STROOPS = 9_223_372_036_854_775_807n;
+const MAX_SOURCE_SEQUENCE = MAX_INT64_STROOPS - 1n;
+const MAX_HOME_DOMAIN_BYTES = 32;
+const DECIMAL_AMOUNT_PATTERN = /^\d+(?:\.\d+)?$/;
+const UNSIGNED_INTEGER_PATTERN = /^\d+$/;
+const HASH_32_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+
+export type SupportedTransactionOperationType =
+  | "createAccount"
+  | "setOptions"
+  | "changeTrust"
+  | "payment"
+  | "createStellarAssetContract";
+
+/**
+ * Explicit source account snapshot carrying the current on-ledger sequence number.
+ * Builders increment the snapshot sequence by `1` to form the unsigned transaction sequence.
+ */
+export interface SourceAccountSnapshot {
+  readonly kind: "snapshot";
+  readonly accountId: string;
+  readonly sequence: string;
+}
+
+/**
+ * Minimal structural dependency on an RPC account loader (e.g. `StellarRpcClient`),
+ * fetching `getAccountSummary` via Stellar RPC `getLedgerEntries` (never Horizon).
+ */
+export interface RpcSourceAccountProvider {
+  readonly config?: { readonly name: SupportedNetwork };
+  getAccountSummary(accountId: string): Promise<RpcAccountSummary | null>;
+}
+
+/**
+ * Source account resolved dynamically from Stellar RPC before building the unsigned transaction.
+ */
+export interface RpcSourceAccountRef {
+  readonly kind: "rpc";
+  readonly accountId: string;
+  readonly rpcClient: RpcSourceAccountProvider;
+}
+
+export type TransactionSourceInput = SourceAccountSnapshot | RpcSourceAccountRef;
+
+export interface BaseTransactionBuildOptions {
+  readonly network: SupportedNetwork;
+  readonly sourceAccount: TransactionSourceInput;
+  /** Max fee per operation in stroops (`>= 100`, integer string or safe integer; defaults to `"100"`). */
+  readonly feeStroops?: string | number;
+  /** Transaction timeout precondition in seconds (`0` = `TimeoutInfinite`, default `300`). */
+  readonly timeoutSeconds?: number;
+}
+
+export interface BuildCreateAccountTxInput extends BaseTransactionBuildOptions {
+  readonly destination: string;
+  /** Positive XLM decimal amount string (`> 0`, max 7 decimals, `<= 922337203685.4775807`). */
+  readonly startingBalance: string;
+  /** Optional operation-level source account (`G...`); omitted when unset. */
+  readonly operationSource?: string;
+}
+
+export type SetOptionsSignerInput =
+  | {
+      readonly type: "ed25519PublicKey";
+      readonly publicKey: string;
+      readonly weight: number;
+    }
+  | {
+      readonly type: "sha256Hash";
+      readonly hashHex: string;
+      readonly weight: number;
+    }
+  | {
+      readonly type: "preAuthTx";
+      readonly hashHex: string;
+      readonly weight: number;
+    }
+  | {
+      readonly type: "signedPayload";
+      readonly payloadStrKey: string;
+      readonly weight: number;
+    };
+
+export interface BuildSetOptionsTxInput extends BaseTransactionBuildOptions {
+  readonly inflationDest?: string;
+  readonly clearFlags?: number;
+  readonly setFlags?: number;
+  readonly masterWeight?: number;
+  readonly lowThreshold?: number;
+  readonly medThreshold?: number;
+  readonly highThreshold?: number;
+  readonly homeDomain?: string;
+  readonly signer?: SetOptionsSignerInput;
+  /** Optional operation-level source account (`G...`); omitted when unset. */
+  readonly operationSource?: string;
+}
+
+export interface BuildChangeTrustTxInput extends BaseTransactionBuildOptions {
+  /** Issued Stellar asset (`{ type: "issued", code, issuer }`); native trustlines are invalid. */
+  readonly asset: IssuedAssetRef;
+  /** Optional trust limit decimal string (`>= 0`, max 7 decimals; `"0"` deletes trustline; defaults to max int64). */
+  readonly limit?: string;
+  /** Optional operation-level source account (`G...`); omitted when unset. */
+  readonly operationSource?: string;
+}
+
+export interface BuildPaymentTxInput extends BaseTransactionBuildOptions {
+  readonly destination: string;
+  readonly asset: ClassicAssetRef;
+  /** Positive decimal amount string (`> 0`, max 7 decimals, `<= 922337203685.4775807`). */
+  readonly amount: string;
+  /** Optional operation-level source account (`G...`); omitted when unset. */
+  readonly operationSource?: string;
+}
+
+export interface BuildDeploySacTxInput extends BaseTransactionBuildOptions {
+  readonly asset: ClassicAssetRef;
+  /** Optional operation-level source account (`G...`); omitted when unset. */
+  readonly operationSource?: string;
+}
+
+/**
+ * Clean, SDK-free DTO describing an **unsigned** and **unsubmitted** Stellar transaction.
+ */
+export interface UnsignedTransactionResult {
+  readonly signed: false;
+  readonly submitted: false;
+  readonly network: SupportedNetwork;
+  readonly networkPassphrase: string;
+  readonly operationType: SupportedTransactionOperationType;
+  readonly sourceAccount: string;
+  readonly operationSourceAccount?: string;
+  readonly accountSequenceBefore: string;
+  readonly transactionSequence: string;
+  readonly feeStroops: string;
+  readonly timeoutSeconds: number;
+  /** Base64-encoded unsigned `TransactionEnvelope` XDR string. */
+  readonly transactionXdr: string;
+}
+
+/**
+ * Unsigned SAC deployment transaction DTO including the deterministically derived
+ * Stellar Asset Contract ID (`C...`).
+ */
+export interface SacDeploymentTransactionResult extends UnsignedTransactionResult {
+  readonly operationType: "createStellarAssetContract";
+  readonly asset: ClassicAssetRef;
+  readonly expectedSacId: string;
+}
+
+function resolveValidatedNetworkPassphrase(network: SupportedNetwork): {
+  network: SupportedNetwork;
+  passphrase: string;
+} {
+  if (typeof network !== "string") {
+    throw new UnsupportedNetworkError(String(network));
+  }
+  assertSupportedNetworkName(network);
+  const passphrase = getExpectedPassphrase(network);
+  assertNotMainnetPassphrase(passphrase);
+  return { network, passphrase };
+}
+
+function parseFeeStroops(rawFee: string | number | undefined): string {
+  if (rawFee === undefined) {
+    return DEFAULT_BASE_FEE_STROOPS;
+  }
+
+  let normalized: string;
+  if (typeof rawFee === "number") {
+    if (!Number.isSafeInteger(rawFee) || rawFee < 0) {
+      throw new InvalidInputError(
+        `Transaction feeStroops must be an integer between ${String(MIN_FEE_STROOPS)} and ${String(MAX_FEE_STROOPS)}.`,
+      );
+    }
+    normalized = String(rawFee);
+  } else if (typeof rawFee === "string") {
+    if (!UNSIGNED_INTEGER_PATTERN.test(rawFee)) {
+      throw new InvalidInputError(
+        `Transaction feeStroops must be an integer string in stroops (${String(MIN_FEE_STROOPS)}..${String(MAX_FEE_STROOPS)}).`,
+      );
+    }
+    normalized = rawFee;
+  } else {
+    throw new InvalidInputError(
+      "Transaction feeStroops must be an integer string or whole number.",
+    );
+  }
+
+  const feeBigInt = BigInt(normalized);
+  if (feeBigInt < MIN_FEE_STROOPS || feeBigInt > MAX_FEE_STROOPS) {
+    throw new InvalidInputError(
+      `Transaction feeStroops must be between ${String(MIN_FEE_STROOPS)} and ${String(MAX_FEE_STROOPS)} stroops.`,
+    );
+  }
+  return feeBigInt.toString();
+}
+
+function parseTimeoutSeconds(rawTimeout: number | undefined): number {
+  if (rawTimeout === undefined) {
+    return DEFAULT_TRANSACTION_TIMEOUT_SECONDS;
+  }
+  if (
+    typeof rawTimeout !== "number" ||
+    !Number.isInteger(rawTimeout) ||
+    rawTimeout < TimeoutInfinite ||
+    rawTimeout > MAX_TRANSACTION_TIMEOUT_SECONDS
+  ) {
+    throw new InvalidInputError(
+      `Transaction timeoutSeconds must be an integer between 0 and ${String(MAX_TRANSACTION_TIMEOUT_SECONDS)}.`,
+    );
+  }
+  return rawTimeout;
+}
+
+function parseSequenceNumber(rawSequence: string, label: string): string {
+  if (typeof rawSequence !== "string" || !UNSIGNED_INTEGER_PATTERN.test(rawSequence)) {
+    throw new InvalidInputError(`${label} must be a non-negative base-10 integer string.`);
+  }
+  const parsed = BigInt(rawSequence);
+  if (parsed < 0n || parsed > MAX_SOURCE_SEQUENCE) {
+    throw new InvalidInputError(
+      `${label} must be between 0 and ${MAX_SOURCE_SEQUENCE.toString()}.`,
+    );
+  }
+  return parsed.toString();
+}
+
+/**
+ * Validates a Stellar decimal amount string strictly using integer stroop math
+ * (never floating-point numbers) per Stellar's 7-decimal `int64` representation.
+ *
+ * @see https://developers.stellar.org/docs/learn/fundamentals/stellar-data-structures/assets#amount-precision
+ */
+export function parseStellarAmountString(
+  rawAmount: string,
+  options: { readonly allowZero: boolean; readonly label: string },
+): string {
+  if (typeof rawAmount !== "string" || !DECIMAL_AMOUNT_PATTERN.test(rawAmount)) {
+    throw new InvalidInputError(
+      `${options.label} must be a canonical non-negative decimal string (e.g. "10.5000000").`,
+    );
+  }
+
+  const [wholePart = "0", fracPart = ""] = rawAmount.split(".");
+  if (fracPart.length > 7) {
+    throw new InvalidInputError(
+      `${options.label} supports at most 7 decimal places (1 stroop = 0.0000001).`,
+    );
+  }
+
+  const totalStroops =
+    BigInt(wholePart) * STROOPS_PER_UNIT + BigInt(fracPart.padEnd(7, "0"));
+
+  if (!options.allowZero && totalStroops <= 0n) {
+    throw new InvalidInputError(`${options.label} must be greater than zero.`);
+  }
+  if (totalStroops > MAX_INT64_STROOPS) {
+    throw new InvalidInputError(
+      `${options.label} exceeds Stellar maximum int64 amount (922337203685.4775807).`,
+    );
+  }
+
+  return rawAmount;
+}
+
+function validateWeightOrThreshold(value: number, label: string): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 255) {
+    throw new InvalidInputError(`${label} must be an integer between 0 and 255.`);
+  }
+  return value;
+}
+
+function validateAccountFlagsMask(value: number, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > MAX_ACCOUNT_FLAGS_MASK
+  ) {
+    throw new InvalidInputError(
+      `${label} must be an integer bitmask between 0 and ${String(MAX_ACCOUNT_FLAGS_MASK)}.`,
+    );
+  }
+  return value;
+}
+
+function validateOptionalOperationSource(operationSource: string | undefined): string | undefined {
+  if (operationSource === undefined) {
+    return undefined;
+  }
+  assertValidPublicKey(operationSource, "Operation source account");
+  return operationSource;
+}
+
+function toSdkClassicAsset(asset: ClassicAssetRef): { sdkAsset: Asset; normalizedAsset: ClassicAssetRef } {
+  assertRuntimeObject(asset, "Asset must be a non-null object.");
+  switch (asset.type) {
+    case "native":
+      return { sdkAsset: Asset.native(), normalizedAsset: { type: "native" } };
+    case "issued": {
+      const sdkAsset = toSdkAsset(asset);
+      return {
+        sdkAsset,
+        normalizedAsset: {
+          type: "issued",
+          code: sdkAsset.getCode(),
+          issuer: asset.issuer,
+        },
+      };
+    }
+    default:
+      throw new InvalidInputError('Asset type must be "native" or "issued".');
+  }
+}
+
+async function resolveSourceAccount(
+  network: SupportedNetwork,
+  sourceInput: TransactionSourceInput,
+): Promise<{ accountId: string; sequence: string }> {
+  assertRuntimeObject(sourceInput, "Transaction sourceAccount must be a non-null object.");
+  assertValidPublicKey(sourceInput.accountId, "Transaction source account");
+
+  switch (sourceInput.kind) {
+    case "snapshot": {
+      const sequence = parseSequenceNumber(
+        sourceInput.sequence,
+        "Source account snapshot sequence",
+      );
+      return { accountId: sourceInput.accountId, sequence };
+    }
+    case "rpc": {
+      assertRuntimeObject(sourceInput.rpcClient, "RPC source provider must be a non-null object.");
+      if (
+        sourceInput.rpcClient.config !== undefined &&
+        sourceInput.rpcClient.config.name !== network
+      ) {
+        throw new InvalidInputError(
+          `RPC client network "${sourceInput.rpcClient.config.name}" does not match transaction network "${network}".`,
+        );
+      }
+
+      const summary = await sourceInput.rpcClient.getAccountSummary(sourceInput.accountId);
+      if (summary === null) {
+        throw new SourceAccountNotFoundError(network);
+      }
+      assertValidPublicKey(summary.accountId, "Loaded source account");
+      if (summary.accountId !== sourceInput.accountId) {
+        throw new InvalidInputError(
+          "Loaded source account identifier does not match requested sourceAccount.",
+        );
+      }
+      const sequence = parseSequenceNumber(summary.sequence, "Loaded source account sequence");
+      return { accountId: summary.accountId, sequence };
+    }
+    default:
+      throw new InvalidInputError(
+        'Transaction sourceAccount kind must be "snapshot" or "rpc".',
+      );
+  }
+}
+
+function buildUnsignedSingleOpTransaction(params: {
+  network: SupportedNetwork;
+  passphrase: string;
+  sourceAccount: { accountId: string; sequence: string };
+  operationType: SupportedTransactionOperationType;
+  operation: xdr.Operation;
+  operationSourceAccount?: string;
+  feeStroops: string;
+  timeoutSeconds: number;
+}): UnsignedTransactionResult {
+  const sdkAccount = new Account(params.sourceAccount.accountId, params.sourceAccount.sequence);
+  const accountSequenceBefore = sdkAccount.sequenceNumber();
+
+  try {
+    const tx = new TransactionBuilder(sdkAccount, {
+      fee: params.feeStroops,
+      networkPassphrase: params.passphrase,
+    })
+      .addOperation(params.operation)
+      .setTimeout(params.timeoutSeconds)
+      .build();
+
+    return {
+      signed: false,
+      submitted: false,
+      network: params.network,
+      networkPassphrase: params.passphrase,
+      operationType: params.operationType,
+      sourceAccount: params.sourceAccount.accountId,
+      ...(params.operationSourceAccount !== undefined
+        ? { operationSourceAccount: params.operationSourceAccount }
+        : {}),
+      accountSequenceBefore,
+      transactionSequence: tx.sequence,
+      feeStroops: params.feeStroops,
+      timeoutSeconds: params.timeoutSeconds,
+      transactionXdr: tx.toXdr(),
+    };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new InvalidInputError(
+      `Failed to build unsigned "${params.operationType}" transaction: ${detail}`,
+    );
+  }
+}
+
+/**
+ * Builds an unsigned Stellar `createAccount` transaction.
+ *
+ * @see https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#create-account
+ */
+export async function buildCreateAccountTransaction(
+  input: BuildCreateAccountTxInput,
+): Promise<UnsignedTransactionResult> {
+  assertRuntimeObject(input, "createAccount input must be a non-null object.");
+  const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
+  const feeStroops = parseFeeStroops(input.feeStroops);
+  const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
+  assertValidPublicKey(input.destination, "Destination account");
+  const startingBalance = parseStellarAmountString(input.startingBalance, {
+    allowZero: false,
+    label: "createAccount startingBalance",
+  });
+  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+  const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
+
+  const operation = Operation.createAccount({
+    destination: input.destination,
+    startingBalance,
+    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
+  });
+
+  return buildUnsignedSingleOpTransaction({
+    network,
+    passphrase,
+    sourceAccount: resolvedSource,
+    operationType: "createAccount",
+    operation,
+    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+    feeStroops,
+    timeoutSeconds,
+  });
+}
+
+function buildSdkSignerOption(signer: SetOptionsSignerInput): NonNullable<Parameters<typeof Operation.setOptions>[0]>["signer"] {
+  assertRuntimeObject(signer, "setOptions signer must be a non-null object.");
+  const weight = validateWeightOrThreshold(signer.weight, "signer.weight");
+
+  switch (signer.type) {
+    case "ed25519PublicKey":
+      assertValidPublicKey(signer.publicKey, "signer.publicKey");
+      return { ed25519PublicKey: signer.publicKey, weight };
+    case "sha256Hash":
+      if (typeof signer.hashHex !== "string" || !HASH_32_HEX_PATTERN.test(signer.hashHex)) {
+        throw new InvalidInputError(
+          "signer.hashHex for sha256Hash must be a 64-character hex string (32 bytes).",
+        );
+      }
+      return { sha256Hash: Buffer.from(signer.hashHex, "hex"), weight };
+    case "preAuthTx":
+      if (typeof signer.hashHex !== "string" || !HASH_32_HEX_PATTERN.test(signer.hashHex)) {
+        throw new InvalidInputError(
+          "signer.hashHex for preAuthTx must be a 64-character hex string (32 bytes).",
+        );
+      }
+      return { preAuthTx: Buffer.from(signer.hashHex, "hex"), weight };
+    case "signedPayload":
+      if (
+        typeof signer.payloadStrKey !== "string" ||
+        !StrKey.isValidSignedPayload(signer.payloadStrKey)
+      ) {
+        throw new InvalidInputError(
+          "signer.payloadStrKey must be a valid Stellar signed payload strkey (P...).",
+        );
+      }
+      return { ed25519SignedPayload: signer.payloadStrKey, weight };
+    default:
+      throw new InvalidInputError(
+        'signer.type must be "ed25519PublicKey", "sha256Hash", "preAuthTx", or "signedPayload".',
+      );
+  }
+}
+
+/**
+ * Builds an unsigned Stellar `setOptions` transaction (account flags, thresholds,
+ * master weight, home domain, inflation destination, or co-signers).
+ *
+ * @see https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#set-options
+ */
+export async function buildSetOptionsTransaction(
+  input: BuildSetOptionsTxInput,
+): Promise<UnsignedTransactionResult> {
+  assertRuntimeObject(input, "setOptions input must be a non-null object.");
+  const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
+  const feeStroops = parseFeeStroops(input.feeStroops);
+  const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
+  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+
+  const hasAnyOption =
+    input.inflationDest !== undefined ||
+    input.clearFlags !== undefined ||
+    input.setFlags !== undefined ||
+    input.masterWeight !== undefined ||
+    input.lowThreshold !== undefined ||
+    input.medThreshold !== undefined ||
+    input.highThreshold !== undefined ||
+    input.homeDomain !== undefined ||
+    input.signer !== undefined;
+
+  if (!hasAnyOption) {
+    throw new InvalidInputError(
+      "setOptions must specify at least one option (flags, thresholds, homeDomain, inflationDest, or signer).",
+    );
+  }
+
+  if (input.inflationDest !== undefined) {
+    assertValidPublicKey(input.inflationDest, "setOptions inflationDest");
+  }
+  const clearFlags =
+    input.clearFlags !== undefined
+      ? validateAccountFlagsMask(input.clearFlags, "setOptions clearFlags")
+      : undefined;
+  const setFlags =
+    input.setFlags !== undefined
+      ? validateAccountFlagsMask(input.setFlags, "setOptions setFlags")
+      : undefined;
+  if (clearFlags !== undefined && setFlags !== undefined && (clearFlags & setFlags) !== 0) {
+    throw new InvalidInputError("setOptions clearFlags and setFlags must not overlap.");
+  }
+
+  const masterWeight =
+    input.masterWeight !== undefined
+      ? validateWeightOrThreshold(input.masterWeight, "setOptions masterWeight")
+      : undefined;
+  const lowThreshold =
+    input.lowThreshold !== undefined
+      ? validateWeightOrThreshold(input.lowThreshold, "setOptions lowThreshold")
+      : undefined;
+  const medThreshold =
+    input.medThreshold !== undefined
+      ? validateWeightOrThreshold(input.medThreshold, "setOptions medThreshold")
+      : undefined;
+  const highThreshold =
+    input.highThreshold !== undefined
+      ? validateWeightOrThreshold(input.highThreshold, "setOptions highThreshold")
+      : undefined;
+
+  if (input.homeDomain !== undefined) {
+    if (typeof input.homeDomain !== "string") {
+      throw new InvalidInputError("setOptions homeDomain must be a string.");
+    }
+    if (Buffer.byteLength(input.homeDomain, "utf8") > MAX_HOME_DOMAIN_BYTES) {
+      throw new InvalidInputError(
+        `setOptions homeDomain must not exceed ${String(MAX_HOME_DOMAIN_BYTES)} UTF-8 bytes.`,
+      );
+    }
+  }
+
+  const sdkSigner = input.signer !== undefined ? buildSdkSignerOption(input.signer) : undefined;
+  const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
+
+  const operation = Operation.setOptions({
+    ...(input.inflationDest !== undefined ? { inflationDest: input.inflationDest } : {}),
+    ...(clearFlags !== undefined ? { clearFlags } : {}),
+    ...(setFlags !== undefined ? { setFlags } : {}),
+    ...(masterWeight !== undefined ? { masterWeight } : {}),
+    ...(lowThreshold !== undefined ? { lowThreshold } : {}),
+    ...(medThreshold !== undefined ? { medThreshold } : {}),
+    ...(highThreshold !== undefined ? { highThreshold } : {}),
+    ...(input.homeDomain !== undefined ? { homeDomain: input.homeDomain } : {}),
+    ...(sdkSigner !== undefined ? { signer: sdkSigner } : {}),
+    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
+  });
+
+  return buildUnsignedSingleOpTransaction({
+    network,
+    passphrase,
+    sourceAccount: resolvedSource,
+    operationType: "setOptions",
+    operation,
+    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+    feeStroops,
+    timeoutSeconds,
+  });
+}
+
+/**
+ * Builds an unsigned Stellar `changeTrust` transaction for an issued asset.
+ * Passing `limit: "0"` removes an existing trustline when the asset balance is zero.
+ *
+ * @see https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#change-trust
+ */
+export async function buildChangeTrustTransaction(
+  input: BuildChangeTrustTxInput,
+): Promise<UnsignedTransactionResult> {
+  assertRuntimeObject(input, "changeTrust input must be a non-null object.");
+  const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
+  const feeStroops = parseFeeStroops(input.feeStroops);
+  const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
+  const sdkAsset = toSdkAsset(input.asset);
+  const limit =
+    input.limit !== undefined
+      ? parseStellarAmountString(input.limit, {
+          allowZero: true,
+          label: "changeTrust limit",
+        })
+      : undefined;
+  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+  const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
+
+  const operation = Operation.changeTrust({
+    asset: sdkAsset,
+    ...(limit !== undefined ? { limit } : {}),
+    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
+  });
+
+  return buildUnsignedSingleOpTransaction({
+    network,
+    passphrase,
+    sourceAccount: resolvedSource,
+    operationType: "changeTrust",
+    operation,
+    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+    feeStroops,
+    timeoutSeconds,
+  });
+}
+
+/**
+ * Builds an unsigned Stellar `payment` transaction for native XLM or an issued asset.
+ *
+ * @see https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#payment
+ */
+export async function buildPaymentTransaction(
+  input: BuildPaymentTxInput,
+): Promise<UnsignedTransactionResult> {
+  assertRuntimeObject(input, "payment input must be a non-null object.");
+  const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
+  const feeStroops = parseFeeStroops(input.feeStroops);
+  const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
+  assertValidPublicKey(input.destination, "Destination account");
+  const { sdkAsset } = toSdkClassicAsset(input.asset);
+  const amount = parseStellarAmountString(input.amount, {
+    allowZero: false,
+    label: "payment amount",
+  });
+  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+  const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
+
+  const operation = Operation.payment({
+    destination: input.destination,
+    asset: sdkAsset,
+    amount,
+    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
+  });
+
+  return buildUnsignedSingleOpTransaction({
+    network,
+    passphrase,
+    sourceAccount: resolvedSource,
+    operationType: "payment",
+    operation,
+    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+    feeStroops,
+    timeoutSeconds,
+  });
+}
+
+/**
+ * Builds an unsigned Stellar Asset Contract (SAC) deployment transaction via
+ * `Operation.createStellarAssetContract` and computes the deterministic `expectedSacId`
+ * using {@link deriveSacId}. Does not deploy custom WASM, simulate, sign, or submit.
+ *
+ * @see https://developers.stellar.org/docs/tokens/stellar-asset-contract
+ */
+export async function buildDeploySacTransaction(
+  input: BuildDeploySacTxInput,
+): Promise<SacDeploymentTransactionResult> {
+  assertRuntimeObject(input, "deploySac input must be a non-null object.");
+  const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
+  const feeStroops = parseFeeStroops(input.feeStroops);
+  const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
+  const { sdkAsset, normalizedAsset } = toSdkClassicAsset(input.asset);
+  const sacIdentity = deriveSacId({ network, asset: normalizedAsset });
+  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+  const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
+
+  const operation = Operation.createStellarAssetContract({
+    asset: sdkAsset,
+    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
+  });
+
+  const baseTx = buildUnsignedSingleOpTransaction({
+    network,
+    passphrase,
+    sourceAccount: resolvedSource,
+    operationType: "createStellarAssetContract",
+    operation,
+    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+    feeStroops,
+    timeoutSeconds,
+  });
+
+  return {
+    ...baseTx,
+    operationType: "createStellarAssetContract",
+    asset: normalizedAsset,
+    expectedSacId: sacIdentity.contractId,
+  };
+}
