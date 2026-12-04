@@ -1,4 +1,6 @@
 import {
+  MainnetRefusedError,
+  NetworkMismatchError,
   STELLAR_ACCOUNT_FLAGS,
   deriveAccountPublicKey,
   deriveSacId,
@@ -86,7 +88,7 @@ function createFakeReader(overrides: Partial<LedgerStateReader> = {}): LedgerSta
 }
 
 describe("packages/core Ledger-as-Truth reconciler", () => {
-  it("classifies already-satisfied accounts, options (including X.../T... signers), trustlines, issued payments, and SACs as present with zero actions", async () => {
+  it("classifies already-satisfied non-payment resources as present while marking all unverifiable payments unknown with zero payment actions", async () => {
     const deployerPk = buildTestnetDeployer();
     const issuerPk = buildTestnetIssuer();
     const cosignerPk = buildTestnetCosigner();
@@ -254,16 +256,21 @@ describe("packages/core Ledger-as-Truth reconciler", () => {
     expect(report.submitted).toBe(false);
     expect(report.summary).toEqual({
       totalSteps: 11,
-      present: 11,
+      present: 9,
       missing: 0,
       drifted: 0,
-      unknown: 0,
+      unknown: 2,
       actionCount: 0,
     });
     expect(report.actions).toEqual([]);
+    expect(report.steps.find((s) => s.step.id === paymentNodeId(0))?.status).toBe("unknown");
+    expect(report.steps.find((s) => s.step.id === paymentNodeId(1))?.status).toBe("unknown");
+    expect(
+      report.diagnostics.filter((d) => d.code === "PAYMENT_UNVERIFIABLE").length,
+    ).toBe(2);
   });
 
-  it("classifies missing, drifted, and non-idempotent native payments deterministically", async () => {
+  it("classifies missing/drifted resources accurately while never inferring missing or emitting payment actions from balances", async () => {
     const deployerPk = buildTestnetDeployer();
     const issuerPk = buildTestnetIssuer();
     const cosignerPk = buildTestnetCosigner();
@@ -374,11 +381,13 @@ describe("packages/core Ledger-as-Truth reconciler", () => {
     expect(stepStatus(trustlineNodeId(0))).toBe("drifted");
     expect(stepActionKind(trustlineNodeId(0))).toBe("establishTrustline");
 
-    expect(stepStatus(paymentNodeId(0))).toBe("missing");
-    expect(stepActionKind(paymentNodeId(0))).toBe("payment");
+    expect(stepStatus(paymentNodeId(0))).toBe("unknown");
+    expect(stepActionKind(paymentNodeId(0))).toBe("none");
 
     expect(stepStatus(paymentNodeId(1))).toBe("unknown");
     expect(stepActionKind(paymentNodeId(1))).toBe("none");
+    expect(report.actions.some((a) => a.kind === "payment")).toBe(false);
+    expect(report.diagnostics.filter((d) => d.code === "PAYMENT_UNVERIFIABLE").length).toBe(2);
 
     expect(stepStatus(sacNodeId(0))).toBe("drifted");
     expect(stepStatus(sacNodeId(1))).toBe("missing");
@@ -523,7 +532,78 @@ describe("packages/core Ledger-as-Truth reconciler", () => {
     expect(report.signed).toBe(false);
     expect(report.submitted).toBe(false);
     expect(report.currentCheckpoint?.ledgerSequence).toBe(12);
-    expect(report.resetDetection?.status).toBe("reset_detected");
+    expect(report.resetDetection?.status).toBe("suspected_reset");
     expect(report.resetDetection?.reasonCode).toBe("SEQUENCE_REGRESSION_FORWARD_TIME");
+  });
+
+  it("handles RPC getNetwork transport failures cleanly with sanitized diagnostics while still propagating governance mismatches", async () => {
+    const pkA = buildTestnetDeployer();
+    const plan = validateAndBuildExecutionPlan({
+      version: 1,
+      network: "testnet",
+      accounts: [
+        { alias: "deployer", source: "external", publicKey: pkA, funding: { method: "friendbot" } },
+      ],
+    });
+
+    const netFailReport = await reconcileExecutionPlan(
+      plan,
+      createFakeReader({
+        getNetwork: () =>
+          Promise.reject(
+            new Error(
+              `getNetwork down Bearer net-secret https://user:pw@rpc.example.com/rpc?k=v ${TEST_ONLY_FAKE_SECRET}`,
+            ),
+          ),
+      }),
+      {
+        previousCheckpoint: {
+          network: "testnet",
+          networkPassphrase: TESTNET_PASSPHRASE,
+          ledgerSequence: 50000,
+          ledgerId: "pre-reset-50000",
+          closeTime: "1700000000",
+        },
+      },
+    );
+
+    expect(netFailReport.summary).toEqual({
+      totalSteps: 1,
+      present: 0,
+      missing: 0,
+      drifted: 0,
+      unknown: 1,
+      actionCount: 0,
+    });
+    expect(netFailReport.resetDetection?.status).toBe("inconclusive");
+    expect(netFailReport.resetDetection?.reasonCode).toBe("RPC_OBSERVATION_INCOMPLETE");
+    const serialized = JSON.stringify(netFailReport);
+    expect(serialized).not.toContain(TEST_ONLY_FAKE_SECRET);
+    expect(serialized).not.toContain("net-secret");
+    expect(serialized).not.toContain("user:pw");
+    expect(serialized).not.toContain("k=v");
+
+    await expect(
+      reconcileExecutionPlan(
+        plan,
+        createFakeReader({
+          getNetwork: () =>
+            Promise.resolve({
+              network: "quickstart",
+              passphrase: getExpectedPassphrase("quickstart"),
+              protocolVersion: "23",
+            }),
+        }),
+      ),
+    ).rejects.toThrow(NetworkMismatchError);
+
+    await expect(
+      reconcileExecutionPlan(
+        plan,
+        createFakeReader({
+          getNetwork: () => Promise.reject(new MainnetRefusedError()),
+        }),
+      ),
+    ).rejects.toThrow(MainnetRefusedError);
   });
 });

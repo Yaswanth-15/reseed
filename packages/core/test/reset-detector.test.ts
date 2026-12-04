@@ -1,10 +1,16 @@
-import { MainnetRefusedError, getExpectedPassphrase } from "@reseed/stellar";
+import {
+  MainnetRefusedError,
+  NetworkMismatchError,
+  getExpectedPassphrase,
+} from "@reseed/stellar";
 import { describe, expect, it } from "vitest";
 import {
   detectNetworkReset,
   inspectNetworkForReset,
   type LedgerCheckpoint,
 } from "../src/index.js";
+
+const TEST_ONLY_FAKE_SECRET = `S${"C".repeat(55)}`;
 
 const TESTNET_PASSPHRASE = getExpectedPassphrase("testnet");
 const QUICKSTART_PASSPHRASE = getExpectedPassphrase("quickstart");
@@ -49,7 +55,7 @@ describe("packages/core network reset detection", () => {
     ).toBe(true);
   });
 
-  it("detects reset when sequence equals previous checkpoint but ledger hash diverges", () => {
+  it("detects conflicting_history_detected when sequence equals baseline but ledger hash diverges", () => {
     const result = detectNetworkReset({
       previousCheckpoint: BASE_TESTNET_CHECKPOINT,
       currentNetwork: {
@@ -65,11 +71,12 @@ describe("packages/core network reset detection", () => {
       },
     });
 
-    expect(result.status).toBe("reset_detected");
+    expect(result.status).toBe("conflicting_history_detected");
     expect(result.reasonCode).toBe("LEDGER_HASH_DIVERGENCE");
+    expect(result.limitations.length).toBeGreaterThanOrEqual(3);
   });
 
-  it("detects reset when sequence regresses while closeTime moves forward", () => {
+  it("classifies sequence regression with forward closeTime as suspected_reset rather than absolute proof", () => {
     const result = detectNetworkReset({
       previousCheckpoint: BASE_TESTNET_CHECKPOINT,
       currentNetwork: {
@@ -85,7 +92,7 @@ describe("packages/core network reset detection", () => {
       },
     });
 
-    expect(result.status).toBe("reset_detected");
+    expect(result.status).toBe("suspected_reset");
     expect(result.reasonCode).toBe("SEQUENCE_REGRESSION_FORWARD_TIME");
     expect(result.evidence.sequenceDelta).toBe(42 - 500000);
     expect(result.evidence.closeTimeDeltaSeconds).toBe("99000");
@@ -179,5 +186,123 @@ describe("packages/core network reset detection", () => {
         "mainnet" as never,
       ),
     ).rejects.toThrow(MainnetRefusedError);
+
+    await expect(
+      inspectNetworkForReset(
+        {
+          getNetwork: () =>
+            Promise.resolve({
+              network: "quickstart",
+              passphrase: QUICKSTART_PASSPHRASE,
+              protocolVersion: "23",
+            }),
+          getLatestLedger: () =>
+            Promise.resolve({
+              id: "x",
+              sequence: 1,
+              protocolVersion: "23",
+              closeTime: "1",
+            }),
+        },
+        "testnet",
+      ),
+    ).rejects.toThrow(NetworkMismatchError);
+  });
+
+  it("handles RPC failures cleanly: preserves usable observations on getHealth failure and returns sanitized inconclusive on essential RPC failures", async () => {
+    // 1. Optional getHealth failure must NOT discard valid getNetwork + getLatestLedger observations.
+    const healthFail = await inspectNetworkForReset(
+      {
+        getNetwork: () =>
+          Promise.resolve({
+            network: "testnet",
+            passphrase: TESTNET_PASSPHRASE,
+            protocolVersion: "23",
+          }),
+        getLatestLedger: () =>
+          Promise.resolve({
+            id: "different-hash-500000",
+            sequence: 500000,
+            protocolVersion: "23",
+            closeTime: "1700500000",
+          }),
+        getHealth: () =>
+          Promise.reject(
+            new Error(
+              `health failed Bearer health-secret https://u:p@rpc.example.com/rpc?token=abc ${TEST_ONLY_FAKE_SECRET}`,
+            ),
+          ),
+      },
+      "testnet",
+      BASE_TESTNET_CHECKPOINT,
+    );
+
+    expect(healthFail.status).toBe("conflicting_history_detected");
+    expect(healthFail.reasonCode).toBe("LEDGER_HASH_DIVERGENCE");
+    expect(healthFail.diagnostics.some((d) => d.code === "RPC_HEALTH_UNAVAILABLE")).toBe(true);
+    const healthSerialized = JSON.stringify(healthFail);
+    expect(healthSerialized).not.toContain(TEST_ONLY_FAKE_SECRET);
+    expect(healthSerialized).not.toContain("health-secret");
+    expect(healthSerialized).not.toContain("u:p");
+    expect(healthSerialized).not.toContain("token=abc");
+
+    // 2. Failed getLatestLedger returns structured inconclusive without leaking secrets/URLs.
+    const latestFail = await inspectNetworkForReset(
+      {
+        getNetwork: () =>
+          Promise.resolve({
+            network: "testnet",
+            passphrase: TESTNET_PASSPHRASE,
+            protocolVersion: "23",
+          }),
+        getLatestLedger: () =>
+          Promise.reject(
+            new Error(
+              `latest failed Bearer latest-secret https://user:pw@rpc.example.com/rpc?key=xyz ${TEST_ONLY_FAKE_SECRET}`,
+            ),
+          ),
+      },
+      "testnet",
+      BASE_TESTNET_CHECKPOINT,
+      2,
+    );
+
+    expect(latestFail.status).toBe("inconclusive");
+    expect(latestFail.reasonCode).toBe("RPC_OBSERVATION_INCOMPLETE");
+    expect(latestFail.evidence.observedMissingCount).toBe(2);
+    expect(latestFail.diagnostics.some((d) => d.code === "MISSING_RESOURCES_NOT_PROOF")).toBe(
+      true,
+    );
+    const latestSerialized = JSON.stringify(latestFail);
+    expect(latestSerialized).not.toContain(TEST_ONLY_FAKE_SECRET);
+    expect(latestSerialized).not.toContain("latest-secret");
+    expect(latestSerialized).not.toContain("user:pw");
+    expect(latestSerialized).not.toContain("key=xyz");
+
+    // 3. Failed getNetwork returns structured inconclusive with sanitized diagnostics.
+    const netFail = await inspectNetworkForReset(
+      {
+        getNetwork: () =>
+          Promise.reject(
+            new Error(`net failed Bearer net-secret https://a:b@rpc.example.com/rpc?x=1`),
+          ),
+        getLatestLedger: () =>
+          Promise.resolve({
+            id: "hash-1",
+            sequence: 1,
+            protocolVersion: "23",
+            closeTime: "100",
+          }),
+      },
+      "testnet",
+      BASE_TESTNET_CHECKPOINT,
+    );
+
+    expect(netFail.status).toBe("inconclusive");
+    expect(netFail.reasonCode).toBe("RPC_OBSERVATION_INCOMPLETE");
+    const netSerialized = JSON.stringify(netFail);
+    expect(netSerialized).not.toContain("net-secret");
+    expect(netSerialized).not.toContain("a:b");
+    expect(netSerialized).not.toContain("x=1");
   });
 });

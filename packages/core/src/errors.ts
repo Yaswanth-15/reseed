@@ -152,8 +152,7 @@ export type ReconcilerDiagnosticCode =
   | "RPC_OBSERVATION_FAILED"
   | "MISSING_EXTERNAL_FUNDING"
   | "UNOBSERVABLE_INFLATION_DEST"
-  | "NATIVE_PAYMENT_UNVERIFIABLE"
-  | "ISSUER_PAYMENT_UNVERIFIABLE"
+  | "PAYMENT_UNVERIFIABLE"
   | "SAC_TARGET_MISMATCH";
 
 export interface ReconciliationDiagnostic {
@@ -193,6 +192,8 @@ export type ResetDiagnosticCode =
   | "SEQUENCE_REGRESSION_POSSIBLE_LAG"
   | "NON_MONOTONIC_CLOSE_TIME"
   | "LEDGER_ADVANCED"
+  | "RPC_HEALTH_UNAVAILABLE"
+  | "RPC_OBSERVATION_INCOMPLETE"
   | "MISSING_RESOURCES_NOT_PROOF";
 
 export interface ResetDetectionDiagnostic {

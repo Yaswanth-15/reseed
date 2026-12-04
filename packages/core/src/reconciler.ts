@@ -1,5 +1,8 @@
 import {
+  MainnetRefusedError,
+  NetworkMismatchError,
   STELLAR_ACCOUNT_FLAGS,
+  assertNetworkPassphraseMatches,
   assertNotMainnetPassphrase,
   assertSupportedNetworkName,
   deriveAccountPublicKey,
@@ -27,6 +30,7 @@ import type {
 } from "./manifest.js";
 import type { ExecutionPlan, ExecutionPlanStep, ExecutionPlanStepKind } from "./planner.js";
 import {
+  buildIncompleteResetResult,
   detectNetworkReset,
   type LedgerCheckpoint,
   type ResetDetectionResult,
@@ -317,14 +321,62 @@ export async function reconcileExecutionPlan(
 
   const diagnostics: ReconciliationDiagnostic[] = [];
 
-  const networkInfo = await reader.getNetwork();
-  assertSupportedNetworkName(networkInfo.network);
-  assertNotMainnetPassphrase(networkInfo.passphrase);
-  if (networkInfo.network !== plan.network || networkInfo.passphrase !== expectedPassphrase) {
-    throw new Error(
-      sanitizeErrorMessage(
-        `RPC network mismatch: expected "${plan.network}", got "${networkInfo.network}".`,
+  let networkInfo: RpcNetworkInfo;
+  try {
+    networkInfo = await reader.getNetwork();
+  } catch (err) {
+    if (err instanceof MainnetRefusedError || err instanceof NetworkMismatchError) {
+      throw err;
+    }
+    const msg = sanitizeErrorMessage(
+      err instanceof Error ? err.message : "Failed to fetch network metadata from Stellar RPC.",
+    );
+    diagnostics.push(
+      createReconciliationDiagnostic(
+        "error",
+        "RPC_OBSERVATION_FAILED",
+        "rpc:network",
+        "rpc.network",
+        `RPC getNetwork failed: ${msg}`,
       ),
+    );
+    const unavailableSteps: ReconciledPlanStep[] = plan.steps.map((step) => ({
+      step,
+      status: "unknown",
+      action: stepAction(
+        step,
+        "none",
+        "Deferred because Stellar RPC network verification failed.",
+      ),
+      reasons: [`Network observation unavailable: ${msg}`],
+    }));
+    const resetDetection =
+      options.previousCheckpoint !== undefined
+        ? buildIncompleteResetResult(
+            `Essential RPC getNetwork observation failed: ${msg}`,
+            options.previousCheckpoint,
+            0,
+          )
+        : undefined;
+    return {
+      signed: false,
+      submitted: false,
+      network: plan.network,
+      networkPassphrase: expectedPassphrase,
+      steps: unavailableSteps,
+      actions: [],
+      summary: summarizeReconciledSteps(unavailableSteps, 0),
+      diagnostics,
+      ...(resetDetection !== undefined ? { resetDetection } : {}),
+    };
+  }
+
+  assertSupportedNetworkName(networkInfo.network);
+  assertNetworkPassphraseMatches(plan.network, networkInfo.passphrase);
+  if (networkInfo.network !== plan.network) {
+    throw new NetworkMismatchError(
+      plan.network,
+      `RPC endpoint reported network "${networkInfo.network}", expected "${plan.network}".`,
     );
   }
 
@@ -562,8 +614,6 @@ export async function reconcileExecutionPlan(
     }
   };
 
-  // Track cumulative remaining issued-asset balance allocated in declaration order per `(toAccountId|code:issuer)`.
-  const remainingIssuedBalanceByKey = new Map<string, bigint>();
   const accountStatusByAlias = new Map<string, ResourceReconciliationStatus>();
   const reconciledSteps: ReconciledPlanStep[] = [];
   const actions: ReconciliationAction[] = [];
@@ -845,139 +895,28 @@ export async function reconcileExecutionPlan(
       case "payment": {
         const toAccountId = accountAddressByAlias.get(step.payment.to);
         resolvedTargetAddress = toAccountId;
-        if (toAccountId === undefined) {
-          status = "unknown";
-          reasons.push("Recipient account public key unavailable without rootSeed.");
-          break;
-        }
-
-        const requiredStroops = decimalAmountToStroops(
-          parseStellarAmountString(step.payment.amount, {
-            allowZero: false,
-            label: "Payment amount",
-          }),
+        status = "unknown";
+        action = stepAction(
+          step,
+          "none",
+          `Manual or idempotency-tracked verification required before executing payment (${step.payment.amount} ${step.payment.asset}).`,
+          toAccountId,
         );
-
-        if (step.payment.resolvedAsset.kind === "issued") {
-          const issuedAsset = step.payment.resolvedAsset.asset;
-          const issuerId = accountAddressByAlias.get(issuedAsset.issuer);
-          if (issuerId === undefined) {
-            status = "unknown";
-            reasons.push("Asset issuer public key unavailable without rootSeed.");
-            break;
-          }
-          if (toAccountId === issuerId) {
-            status = "unknown";
-            reasons.push(
-              `Issued-asset payment to asset issuer "${issuedAsset.issuer}" cannot be verified via trustline balance.`,
-            );
-            diagnostics.push(
-              createReconciliationDiagnostic(
-                "info",
-                "ISSUER_PAYMENT_UNVERIFIABLE",
-                step.id,
-                step.path,
-                `Payment to issuer "${issuedAsset.issuer}" for ${issuedAsset.code} cannot be verified from a trustline balance.`,
-              ),
-            );
-            break;
-          }
-
-          const assetRef: IssuedAssetRef = {
-            type: "issued",
-            code: issuedAsset.code,
-            issuer: issuerId,
-          };
-          const tlLookup = await loadTrustline(toAccountId, assetRef, step);
-          if (!tlLookup.ok) {
-            status = "unknown";
-            reasons.push(
-              `Recipient trustline state unavailable: ${tlLookup.errorMessage ?? "RPC error"}.`,
-            );
-            break;
-          }
-          if (tlLookup.value === null) {
-            status = "missing";
-            reasons.push(
-              `Recipient "${step.payment.to}" has no trustline/balance for ${issuedAsset.code}.`,
-            );
-            action = stepAction(
-              step,
-              "payment",
-              `Send ${step.payment.amount} ${issuedAsset.code} from "${step.payment.from}" to "${step.payment.to}".`,
-              toAccountId,
-            );
-            break;
-          }
-
-          const balanceCacheKey = `${toAccountId}|${assetRef.code}:${assetRef.issuer}`;
-          const available =
-            remainingIssuedBalanceByKey.get(balanceCacheKey) ??
-            BigInt(tlLookup.value.balanceStroops);
-          if (available >= requiredStroops) {
-            remainingIssuedBalanceByKey.set(balanceCacheKey, available - requiredStroops);
-            status = "present";
-            reasons.push(
-              `Recipient trustline balance satisfies ${step.payment.amount} ${issuedAsset.code}.`,
-            );
-          } else {
-            remainingIssuedBalanceByKey.set(balanceCacheKey, 0n);
-            status = "missing";
-            reasons.push(
-              `Recipient ${issuedAsset.code} balance (${available.toString()} stroops) is below required ${requiredStroops.toString()} stroops.`,
-            );
-            action = stepAction(
-              step,
-              "payment",
-              `Send ${step.payment.amount} ${issuedAsset.code} from "${step.payment.from}" to "${step.payment.to}".`,
-              toAccountId,
-            );
-          }
-          break;
+        if (toAccountId === undefined) {
+          reasons.push("Recipient account public key unavailable without rootSeed.");
         }
-
-        // Native XLM payment reconciliation:
-        const acctLookup = await loadAccount(toAccountId, step);
-        if (!acctLookup.ok) {
-          status = "unknown";
-          reasons.push(
-            `Recipient account balance unavailable: ${acctLookup.errorMessage ?? "RPC error"}.`,
-          );
-        } else if (acctLookup.value === null) {
-          status = "missing";
-          reasons.push(`Recipient account ${toAccountId} does not exist on ledger.`);
-          action = stepAction(
-            step,
-            "payment",
-            `Send ${step.payment.amount} XLM from "${step.payment.from}" to "${step.payment.to}".`,
-            toAccountId,
-          );
-        } else if (BigInt(acctLookup.value.balanceStroops) < requiredStroops) {
-          status = "missing";
-          reasons.push(
-            `Recipient XLM balance (${acctLookup.value.balanceStroops} stroops) is below required ${requiredStroops.toString()} stroops.`,
-          );
-          action = stepAction(
-            step,
-            "payment",
-            `Send ${step.payment.amount} XLM from "${step.payment.from}" to "${step.payment.to}".`,
-            toAccountId,
-          );
-        } else {
-          status = "unknown";
-          reasons.push(
-            "Existing recipient XLM balance cannot confirm whether this specific native payment ran without transaction history.",
-          );
-          diagnostics.push(
-            createReconciliationDiagnostic(
-              "info",
-              "NATIVE_PAYMENT_UNVERIFIABLE",
-              step.id,
-              step.path,
-              `Native XLM payment "${step.id}" to existing account ${toAccountId} is classified unknown (cumulative XLM balance alone cannot distinguish prior funding from this transfer).`,
-            ),
-          );
-        }
+        reasons.push(
+          "Payment completion cannot be inferred from account or trustline balances alone because unrelated transfers or subsequent spending cannot be distinguished without transaction history or a durable idempotency mechanism.",
+        );
+        diagnostics.push(
+          createReconciliationDiagnostic(
+            "info",
+            "PAYMENT_UNVERIFIABLE",
+            step.id,
+            step.path,
+            `Payment "${step.id}" (${step.payment.asset}) classified as unknown: Stellar RPC ledger entry balances cannot prove whether this transfer occurred; transaction history or a durable idempotency mechanism is required before emitting an automatic payment action.`,
+          ),
+        );
         break;
       }
     }
@@ -994,11 +933,48 @@ export async function reconcileExecutionPlan(
     });
   }
 
+  const summary = summarizeReconciledSteps(reconciledSteps, actions.length);
+
+  const resetDetection =
+    options.previousCheckpoint === undefined
+      ? undefined
+      : latestLedger !== undefined
+        ? detectNetworkReset({
+            previousCheckpoint: options.previousCheckpoint,
+            currentNetwork: networkInfo,
+            currentLatestLedger: latestLedger,
+            ...(health !== undefined ? { currentHealth: health } : {}),
+            observedMissingCount: summary.missing,
+          })
+        : buildIncompleteResetResult(
+            "Latest ledger observation was unavailable for reset comparison.",
+            options.previousCheckpoint,
+            summary.missing,
+          );
+
+  return {
+    signed: false,
+    submitted: false,
+    network: plan.network,
+    networkPassphrase: expectedPassphrase,
+    steps: reconciledSteps,
+    actions,
+    summary,
+    diagnostics,
+    ...(currentCheckpoint !== undefined ? { currentCheckpoint } : {}),
+    ...(resetDetection !== undefined ? { resetDetection } : {}),
+  };
+}
+
+function summarizeReconciledSteps(
+  steps: readonly ReconciledPlanStep[],
+  actionCount: number,
+): ReconciliationSummary {
   let present = 0;
   let missing = 0;
   let drifted = 0;
   let unknown = 0;
-  for (const s of reconciledSteps) {
+  for (const s of steps) {
     switch (s.status) {
       case "present":
         present++;
@@ -1014,35 +990,12 @@ export async function reconcileExecutionPlan(
         break;
     }
   }
-
-  const resetDetection =
-    options.previousCheckpoint !== undefined && latestLedger !== undefined
-      ? detectNetworkReset({
-          previousCheckpoint: options.previousCheckpoint,
-          currentNetwork: networkInfo,
-          currentLatestLedger: latestLedger,
-          ...(health !== undefined ? { currentHealth: health } : {}),
-          observedMissingCount: missing,
-        })
-      : undefined;
-
   return {
-    signed: false,
-    submitted: false,
-    network: plan.network,
-    networkPassphrase: expectedPassphrase,
-    steps: reconciledSteps,
-    actions,
-    summary: {
-      totalSteps: reconciledSteps.length,
-      present,
-      missing,
-      drifted,
-      unknown,
-      actionCount: actions.length,
-    },
-    diagnostics,
-    ...(currentCheckpoint !== undefined ? { currentCheckpoint } : {}),
-    ...(resetDetection !== undefined ? { resetDetection } : {}),
+    totalSteps: steps.length,
+    present,
+    missing,
+    drifted,
+    unknown,
+    actionCount,
   };
 }

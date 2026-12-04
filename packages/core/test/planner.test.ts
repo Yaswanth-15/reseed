@@ -265,4 +265,104 @@ describe("packages/core DAG planner", () => {
       expect(malformedRes.diagnostics[0]?.code).toBe("PLAN_INVALID_INPUT");
     }
   });
+
+  it("enforces issued-asset trustline prerequisites cleanly for issuer-to-holder and holder-to-holder payments", () => {
+    // 1. Valid issuer-to-holder payment: issuer is exempt; recipient declares active trustline.
+    const issuerToHolder = validateAndBuildExecutionPlan({
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        { alias: "issuer", source: "external", publicKey: TEST_PK_A },
+        { alias: "holder", source: "external", publicKey: TEST_PK_B },
+      ],
+      assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+      trustlines: [{ account: "holder", asset: "usdc" }],
+      payments: [{ from: "issuer", to: "holder", asset: "usdc", amount: "100" }],
+    });
+    expect(issuerToHolder.stepById[paymentNodeId(0)]?.dependsOn).toContain(trustlineNodeId(0));
+
+    // 2. Valid holder-to-holder payment: both non-issuer sender and recipient declare active trustlines.
+    const pkC = deriveAccountPublicKey({
+      rootSeed: TEST_ONLY_ROOT_SEED,
+      network: "quickstart",
+      alias: "holder-two",
+    }).publicKey;
+    const holderToHolder = validateAndBuildExecutionPlan({
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        { alias: "issuer", source: "external", publicKey: TEST_PK_A },
+        { alias: "holder-a", source: "external", publicKey: TEST_PK_B },
+        { alias: "holder-b", source: "external", publicKey: pkC },
+      ],
+      assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+      trustlines: [
+        { account: "holder-a", asset: "usdc", limit: "500" },
+        { account: "holder-b", asset: "usdc", limit: "500" },
+      ],
+      payments: [{ from: "holder-a", to: "holder-b", asset: "usdc", amount: "25" }],
+    });
+    expect(holderToHolder.stepById[paymentNodeId(0)]?.dependsOn).toContain(trustlineNodeId(0));
+    expect(holderToHolder.stepById[paymentNodeId(0)]?.dependsOn).toContain(trustlineNodeId(1));
+
+    // 3. Missing recipient trustline -> structured PLAN_MISSING_DEPENDENCY.
+    const missingRecipientTl = buildExecutionPlan(
+      validateAndResolveManifest({
+        version: 1,
+        network: "quickstart",
+        accounts: [
+          { alias: "issuer", source: "external", publicKey: TEST_PK_A },
+          { alias: "holder", source: "external", publicKey: TEST_PK_B },
+        ],
+        assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+        payments: [{ from: "issuer", to: "holder", asset: "usdc", amount: "50" }],
+      }),
+    );
+    expect(missingRecipientTl.ok).toBe(false);
+    if (!missingRecipientTl.ok) {
+      expect(missingRecipientTl.diagnostics[0]?.code).toBe("PLAN_MISSING_DEPENDENCY");
+      expect(missingRecipientTl.diagnostics[0]?.path).toBe("payments[0].to");
+    }
+
+    // 4. Missing non-issuer sender trustline -> structured PLAN_MISSING_DEPENDENCY.
+    const missingSenderTl = buildExecutionPlan(
+      validateAndResolveManifest({
+        version: 1,
+        network: "quickstart",
+        accounts: [
+          { alias: "issuer", source: "external", publicKey: TEST_PK_A },
+          { alias: "holder-a", source: "external", publicKey: TEST_PK_B },
+          { alias: "holder-b", source: "external", publicKey: pkC },
+        ],
+        assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+        trustlines: [{ account: "holder-b", asset: "usdc" }],
+        payments: [{ from: "holder-a", to: "holder-b", asset: "usdc", amount: "10" }],
+      }),
+    );
+    expect(missingSenderTl.ok).toBe(false);
+    if (!missingSenderTl.ok) {
+      expect(missingSenderTl.diagnostics[0]?.code).toBe("PLAN_MISSING_DEPENDENCY");
+      expect(missingSenderTl.diagnostics[0]?.path).toBe("payments[0].from");
+    }
+
+    // 5. Trustline with limit "0" (deletion) does NOT satisfy payment trustline prerequisite.
+    const deletedTrustline = buildExecutionPlan(
+      validateAndResolveManifest({
+        version: 1,
+        network: "quickstart",
+        accounts: [
+          { alias: "issuer", source: "external", publicKey: TEST_PK_A },
+          { alias: "holder", source: "external", publicKey: TEST_PK_B },
+        ],
+        assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+        trustlines: [{ account: "holder", asset: "usdc", limit: "0" }],
+        payments: [{ from: "issuer", to: "holder", asset: "usdc", amount: "10" }],
+      }),
+    );
+    expect(deletedTrustline.ok).toBe(false);
+    if (!deletedTrustline.ok) {
+      expect(deletedTrustline.diagnostics[0]?.code).toBe("PLAN_MISSING_DEPENDENCY");
+      expect(deletedTrustline.diagnostics[0]?.path).toBe("payments[0].to");
+    }
+  });
 });

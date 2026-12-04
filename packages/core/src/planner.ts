@@ -357,14 +357,19 @@ export function buildExecutionPlan(resolved: ResolvedManifest): PlanBuildResult 
   const canonical = refCheck.resolved;
   const draftSteps: DraftStep[] = [];
 
-  // Index declared trustlines by `(accountAlias, canonicalAssetIdentity)` so payments can wait for holder/recipient trustlines.
-  const trustlineIdByHolderAsset = new Map<string, string>();
+  // Index declared active trustlines by `(accountAlias, canonicalAssetIdentity)` and collect missing payment prerequisite errors.
+  const activeTrustlineIdByHolderAsset = new Map<string, string>();
   canonical.trustlines.forEach((trustline) => {
-    trustlineIdByHolderAsset.set(
+    if (trustline.limit !== undefined && /^0(?:\.0+)?$/.test(trustline.limit)) {
+      return;
+    }
+    activeTrustlineIdByHolderAsset.set(
       `${trustline.account}->${trustline.resolvedAsset.canonicalIdentity}`,
       trustlineNodeId(trustline.index),
     );
   });
+
+  const prerequisiteDiagnostics: PlanDiagnostic[] = [];
 
   // 1. Account creation/funding nodes + optional setOptions nodes.
   for (const account of canonical.accounts) {
@@ -449,33 +454,60 @@ export function buildExecutionPlan(resolved: ResolvedManifest): PlanBuildResult 
     });
   }
 
-  // 5. Payments depend on sender account, recipient account, and (for issued assets) asset + declared trustlines.
+  // 5. Payments depend on sender account, recipient account, and (for issued assets) required active trustlines.
   for (const payment of canonical.payments) {
+    const paymentPath = `payments[${String(payment.index)}]`;
     const paymentDeps: string[] = [accountNodeId(payment.from), accountNodeId(payment.to)];
     if (payment.resolvedAsset.kind === "issued") {
       const issued = payment.resolvedAsset.asset;
       paymentDeps.push(assetNodeId(issued.alias));
-      const fromTrustline = trustlineIdByHolderAsset.get(
-        `${payment.from}->${issued.canonicalIdentity}`,
-      );
-      if (fromTrustline !== undefined) {
-        paymentDeps.push(fromTrustline);
+
+      if (payment.from !== issued.issuer) {
+        const fromTrustline = activeTrustlineIdByHolderAsset.get(
+          `${payment.from}->${issued.canonicalIdentity}`,
+        );
+        if (fromTrustline === undefined) {
+          prerequisiteDiagnostics.push(
+            createPlanDiagnostic(
+              "PLAN_MISSING_DEPENDENCY",
+              `${paymentPath}.from`,
+              `Non-issuer payment sender "${payment.from}" must declare an active trustline for issued asset "${issued.alias}" (${issued.code}).`,
+            ),
+          );
+        } else {
+          paymentDeps.push(fromTrustline);
+        }
       }
-      const toTrustline = trustlineIdByHolderAsset.get(
-        `${payment.to}->${issued.canonicalIdentity}`,
-      );
-      if (toTrustline !== undefined) {
-        paymentDeps.push(toTrustline);
+
+      if (payment.to !== issued.issuer) {
+        const toTrustline = activeTrustlineIdByHolderAsset.get(
+          `${payment.to}->${issued.canonicalIdentity}`,
+        );
+        if (toTrustline === undefined) {
+          prerequisiteDiagnostics.push(
+            createPlanDiagnostic(
+              "PLAN_MISSING_DEPENDENCY",
+              `${paymentPath}.to`,
+              `Non-issuer payment recipient "${payment.to}" must declare an active trustline for issued asset "${issued.alias}" (${issued.code}).`,
+            ),
+          );
+        } else {
+          paymentDeps.push(toTrustline);
+        }
       }
     }
     draftSteps.push({
       id: paymentNodeId(payment.index),
       kind: "payment",
-      path: `payments[${String(payment.index)}]`,
+      path: paymentPath,
       declarationIndex: payment.index,
       rawDeps: paymentDeps,
       payment,
     });
+  }
+
+  if (prerequisiteDiagnostics.length > 0) {
+    return { ok: false, diagnostics: prerequisiteDiagnostics };
   }
 
   // Also ensure any caller-injected missing dependencies in `resolved` (if modified) are caught cleanly.

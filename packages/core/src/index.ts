@@ -81,6 +81,8 @@ export {
   type TrustlinePlanStep,
 } from "./planner.js";
 export {
+  RESET_DETECTION_LIMITATIONS,
+  buildIncompleteResetResult,
   detectNetworkReset,
   inspectNetworkForReset,
   type LedgerCheckpoint,
