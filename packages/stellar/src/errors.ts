@@ -247,3 +247,37 @@ export class SourceAccountNotFoundError extends StellarBoundaryError {
     this.network = network;
   }
 }
+
+/**
+ * Thrown when a transaction requires a signature from an `external` account
+ * that holds no in-memory derived secret in Phase 2 (ADR-0006 D2).
+ */
+export class ExternalSignerUnsupportedError extends StellarBoundaryError {
+  readonly publicKey: string;
+  readonly alias?: string;
+
+  constructor(publicKey: string, alias?: string) {
+    const label = alias !== undefined ? `account "${alias}" (${publicKey})` : `account ${publicKey}`;
+    super(
+      "EXTERNAL_SIGNER_UNSUPPORTED",
+      `External account signing is not supported in Phase 2 (ADR-0006 D2): cannot sign in memory for ${label}.`,
+    );
+    this.publicKey = publicKey;
+    if (alias !== undefined) {
+      this.alias = alias;
+    }
+  }
+}
+
+/**
+ * Thrown when a transaction containing one or more `payment` operations is passed
+ * to signing or RPC submission without explicit `allowPayments: true` opt-in (ADR-0007 D3).
+ */
+export class PaymentOptInRequiredError extends StellarBoundaryError {
+  constructor(operationName: "sign" | "submit") {
+    super(
+      "PAYMENT_OPT_IN_REQUIRED",
+      `Refused to ${operationName} transaction containing payment operations without explicit allowPayments: true opt-in (ADR-0007 D3).`,
+    );
+  }
+}

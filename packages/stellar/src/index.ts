@@ -9,11 +9,13 @@
 export const STELLAR_PACKAGE_BOUNDARY = "@reseed/stellar" as const;
 
 export {
+  ExternalSignerUnsupportedError,
   FriendbotRequestError,
   InvalidInputError,
   InvalidRpcUrlError,
   MainnetRefusedError,
   NetworkMismatchError,
+  PaymentOptInRequiredError,
   RpcRequestError,
   SourceAccountNotFoundError,
   StellarBoundaryError,
@@ -137,3 +139,25 @@ export {
   type TransactionSourceInput,
   type UnsignedTransactionResult,
 } from "./transactions.js";
+export {
+  DEFAULT_TX_POLL_INTERVAL_MS,
+  DEFAULT_TX_POLL_MAX_ATTEMPTS,
+  DEFAULT_TX_POLL_TIMEOUT_MS,
+  MAX_SEND_TRANSACTION_RETRIES,
+  MAX_TX_POLL_ATTEMPTS,
+  MAX_TX_POLL_INTERVAL_MS,
+  MAX_TX_POLL_TIMEOUT_MS,
+  signTransactionInMemory,
+  type DerivedTransactionSignerInput,
+  type ExternalTransactionSignerInput,
+  type RpcGetTransactionStatus,
+  type RpcSendTransactionStatus,
+  type SignTransactionInput,
+  type SignedTransactionResult,
+  type SubmitAndPollTransactionInput,
+  type SubmitSignedTransactionInput,
+  type TransactionExecutionOutcome,
+  type TransactionExecutionResult,
+  type TransactionObservationResult,
+  type TransactionSignerInput,
+} from "./signing.js";
