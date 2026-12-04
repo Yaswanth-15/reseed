@@ -17,7 +17,7 @@ Pure manifest schema, validation, and cross-resource reference resolution layer 
    - Required when any account uses `source: "derived"`.
 2. **`accounts[]`:**
    - Derived (`{ alias, source: "derived" }`) or external (`{ alias, source: "external", publicKey }`).
-   - Alias must match `^[a-z][a-z0-9-]{0,63}$` (`RESEED_KDF_ALIAS_PATTERN`).
+   - Alias must match `^[a-z][a-z0-9-]{0,63}$` (`RESEED_KDF_ALIAS_PATTERN`) and cannot be `"native"` (reserved for XLM in payment/SAC asset targets).
    - Optional `funding`: `{ method: "friendbot" }` or `{ method: "createAccount", from: "<account-alias>", startingBalance: "<decimal>" }`.
    - Optional `options`: `inflationDest` (account alias), `setFlags` / `clearFlags` (`required`, `revocable`, `immutable`, `clawbackEnabled`), `thresholds` (`masterWeight`, `low`, `medium`, `high` in `0..255`), `homeDomain` (<= 32 UTF-8 bytes), `signers` (`account`, `ed25519PublicKey`, `sha256Hash`, `preAuthTx`, `signedPayload`, weight `0..255`).
 3. **`assets[]`:**
@@ -31,8 +31,8 @@ Pure manifest schema, validation, and cross-resource reference resolution layer 
 
 ## Validation & Reference Resolution Rules
 
-- **Strict schema validation:** Rejects missing required fields, unknown fields, type mismatches, non-canonical decimal amounts (max 7 decimal places, `<= 922337203685.4775807`, never floating-point), invalid `G...` / `P...` StrKeys, overlapping flags, and `S...` secret keys without silently coercing values or echoing secrets in diagnostics.
-- **Cross-resource reference resolver (`resolver.ts`):** Separate from schema validation; detects missing references, wrong resource types (e.g., an asset alias where an account is expected), ambiguous cross-namespace references, duplicate aliases/external public keys/asset identities/trustlines/SAC targets/signers, and prohibited self-references (self-funding, self-payment, issuer trusting own asset), while preserving original declaration order.
+- **Strict schema validation:** Runtime-neutral (`TextEncoder` UTF-8 byte checks, no Node `Buffer` dependency); rejects missing required fields, unknown fields, type mismatches, non-canonical decimal amounts (max 7 decimal places, `<= 922337203685.4775807`, never floating-point), invalid `G...` / `P...` StrKeys, overlapping flags, reserved `"native"` aliases, and `S...` / whitespace-padded seed values without silently coercing values or echoing secrets in diagnostics.
+- **Cross-resource reference resolver (`resolver.ts`):** Validates runtime inputs via `validateManifestSchema` when invoked directly through `resolveManifestReferences`, then resolves references using canonical ledger identities (`account:<G...>` for `external` or `inlineTestSeed` derived accounts; `derived:<network>:<alias>` for `env` seeds). Detects missing references, wrong resource types, ambiguous cross-namespace collisions, duplicate aliases, duplicate external/derived public keys, duplicate canonical asset identities, canonical trustline duplicates/self-issuance, duplicate SAC targets/signers, and prohibited self-references while preserving original declaration order.
 
 ## Examples
 

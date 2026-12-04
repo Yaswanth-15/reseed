@@ -162,7 +162,7 @@ describe("packages/core manifest schema & validation", () => {
     expect(resolved.manifest.version).toBe(1);
     expect(resolved.manifest.network).toBe("testnet");
     expect(resolved.accounts.map((a) => a.alias)).toEqual(["deployer", "issuer", "cosigner"]);
-    expect(resolved.assets[0]?.canonicalIdentity).toBe("USDC@derived:issuer");
+    expect(resolved.assets[0]?.canonicalIdentity).toBe("USDC@derived:testnet:issuer");
     expect(resolved.trustlines[0]?.resolvedAsset.alias).toBe("usdc");
     expect(resolved.payments[0]?.resolvedAsset).toMatchObject({ kind: "issued" });
     expect(resolved.payments[1]?.resolvedAsset).toEqual({ kind: "native" });
@@ -589,4 +589,378 @@ describe("packages/core cross-resource reference resolver", () => {
     const run2 = validateAndResolveManifest(full);
     expect(JSON.stringify(run1)).toBe(JSON.stringify(run2));
   });
+
+  it("detects duplicate trustlines and self-issuance across aliased and mixed canonical account/asset identities", () => {
+    const duplicateHolderRes = validateManifestSchema({
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        { alias: "issuer", source: "external", publicKey: TEST_PK_B },
+        { alias: "holder-a", source: "external", publicKey: TEST_PK_A },
+        { alias: "holder-b", source: "external", publicKey: TEST_PK_A },
+      ],
+      assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+      trustlines: [
+        { account: "holder-a", asset: "usdc" },
+        { account: "holder-b", asset: "usdc" },
+      ],
+    });
+    expect(duplicateHolderRes.ok).toBe(true);
+    if (!duplicateHolderRes.ok) return;
+    const holderResolved = resolveManifestReferences(duplicateHolderRes.manifest);
+    expect(holderResolved.ok).toBe(false);
+    if (!holderResolved.ok) {
+      expect(
+        holderResolved.diagnostics.some(
+          (d) => d.code === "DUPLICATE_PUBLIC_KEY" && d.path === "accounts[2].publicKey",
+        ),
+      ).toBe(true);
+      expect(
+        holderResolved.diagnostics.some(
+          (d) => d.code === "DUPLICATE_TRUSTLINE" && d.path === "trustlines[1]",
+        ),
+      ).toBe(true);
+    }
+
+    const duplicateAssetTrustlineRes = validateAndResolveManifestSafe({
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        { alias: "issuer", source: "external", publicKey: TEST_PK_B },
+        { alias: "holder", source: "external", publicKey: TEST_PK_A },
+      ],
+      assets: [
+        { alias: "usdc-a", code: "USDC", issuer: "issuer" },
+        { alias: "usdc-b", code: "USDC", issuer: "issuer" },
+      ],
+      trustlines: [
+        { account: "holder", asset: "usdc-a" },
+        { account: "holder", asset: "usdc-b" },
+      ],
+    });
+    expect(duplicateAssetTrustlineRes.ok).toBe(false);
+    if (!duplicateAssetTrustlineRes.ok) {
+      expect(
+        duplicateAssetTrustlineRes.diagnostics.some(
+          (d) => d.code === "DUPLICATE_ASSET_IDENTITY" && d.path === "assets[1]",
+        ),
+      ).toBe(true);
+      expect(
+        duplicateAssetTrustlineRes.diagnostics.some(
+          (d) => d.code === "DUPLICATE_TRUSTLINE" && d.path === "trustlines[1]",
+        ),
+      ).toBe(true);
+    }
+
+    // Derived inlineTestSeed account ("deployer" -> TEST_PK_A) + external account with TEST_PK_A,
+    // plus derived inlineTestSeed issuer ("issuer" -> TEST_PK_B) + external issuer with TEST_PK_B.
+    const mixedCanonicalRes = validateAndResolveManifestSafe({
+      version: 1,
+      network: "quickstart",
+      seed: { mode: "inlineTestSeed", value: TEST_ONLY_ROOT_SEED, testOnly: true },
+      accounts: [
+        { alias: "deployer", source: "derived" },
+        { alias: "ext-deployer", source: "external", publicKey: TEST_PK_A },
+        { alias: "issuer", source: "derived" },
+        { alias: "ext-issuer", source: "external", publicKey: TEST_PK_B },
+      ],
+      assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+      trustlines: [
+        { account: "deployer", asset: "usdc" },
+        { account: "ext-deployer", asset: "usdc" },
+        { account: "ext-issuer", asset: "usdc" },
+      ],
+    });
+    expect(mixedCanonicalRes.ok).toBe(false);
+    if (!mixedCanonicalRes.ok) {
+      expect(
+        mixedCanonicalRes.diagnostics.some(
+          (d) => d.code === "DUPLICATE_TRUSTLINE" && d.path === "trustlines[1]",
+        ),
+      ).toBe(true);
+      expect(
+        mixedCanonicalRes.diagnostics.some(
+          (d) => d.code === "SELF_REFERENCE" && d.path === "trustlines[2].account",
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("reserves 'native' as an alias and prevents cross-namespace alias collisions from resolving silently", () => {
+    for (const nativeAliasManifest of [
+      {
+        version: 1,
+        network: "quickstart",
+        accounts: [{ alias: "native", source: "external", publicKey: TEST_PK_A }],
+      },
+      {
+        version: 1,
+        network: "quickstart",
+        accounts: [{ alias: "issuer", source: "external", publicKey: TEST_PK_A }],
+        assets: [{ alias: "native", code: "USDC", issuer: "issuer" }],
+      },
+      {
+        version: 1,
+        network: "quickstart",
+        accounts: [
+          { alias: "issuer", source: "external", publicKey: TEST_PK_A },
+          { alias: "holder", source: "external", publicKey: TEST_PK_B },
+        ],
+        assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+        trustlines: [{ alias: "native", account: "holder", asset: "usdc" }],
+      },
+      {
+        version: 1,
+        network: "quickstart",
+        accounts: [
+          { alias: "alice", source: "external", publicKey: TEST_PK_A },
+          { alias: "bob", source: "external", publicKey: TEST_PK_B },
+        ],
+        payments: [{ alias: "native", from: "alice", to: "bob", asset: "native", amount: "10" }],
+      },
+      {
+        version: 1,
+        network: "quickstart",
+        sacs: [{ alias: "native", asset: "native" }],
+      },
+    ]) {
+      const schemaRes = validateManifestSchema(nativeAliasManifest);
+      expect(schemaRes.ok).toBe(false);
+      if (!schemaRes.ok) {
+        expect(schemaRes.diagnostics.some((d) => d.code === "INVALID_ALIAS")).toBe(true);
+      }
+    }
+
+    const collisionRes = validateAndResolveManifestSafe({
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        { alias: "shared-acct", source: "external", publicKey: TEST_PK_A },
+        { alias: "alice", source: "external", publicKey: TEST_PK_B },
+      ],
+      assets: [{ alias: "shared-asset", code: "USDC", issuer: "alice" }],
+      trustlines: [
+        { alias: "shared-asset", account: "alice", asset: "shared-asset" },
+        { alias: "tl-only", account: "alice", asset: "shared-asset" },
+      ],
+      payments: [
+        { alias: "pay-collision", from: "alice", to: "shared-acct", asset: "native", amount: "1" },
+        { alias: "pay-only", from: "shared-acct", to: "tl-only", asset: "shared-asset", amount: "2" },
+        { from: "pay-only", to: "sac-only", asset: "sac-only", amount: "3" },
+      ],
+      sacs: [
+        { alias: "shared-acct", asset: "native" },
+        { alias: "sac-only", asset: "native" },
+      ],
+    });
+    expect(collisionRes.ok).toBe(false);
+    if (!collisionRes.ok) {
+      const codesAndPaths = collisionRes.diagnostics.map((d) => `${d.code}@${d.path}`);
+      expect(codesAndPaths).toContain("DUPLICATE_ALIAS@trustlines[0].alias");
+      expect(codesAndPaths).toContain("DUPLICATE_ALIAS@sacs[0].alias");
+      expect(codesAndPaths).toContain("AMBIGUOUS_REFERENCE@trustlines[0].asset");
+      expect(codesAndPaths).toContain("AMBIGUOUS_REFERENCE@payments[0].to");
+      expect(codesAndPaths).toContain("AMBIGUOUS_REFERENCE@payments[1].from");
+      expect(codesAndPaths).toContain("AMBIGUOUS_REFERENCE@payments[1].asset");
+      expect(codesAndPaths).toContain("WRONG_RESOURCE_TYPE@payments[1].to");
+      expect(codesAndPaths).toContain("WRONG_RESOURCE_TYPE@payments[2].from");
+      expect(codesAndPaths).toContain("WRONG_RESOURCE_TYPE@payments[2].to");
+      expect(codesAndPaths).toContain("WRONG_RESOURCE_TYPE@payments[2].asset");
+    }
+  });
+
+  it("keeps canonical asset identity consistent across networks, aliases, and derived/external equality", () => {
+    const testnetManifest = {
+      version: 1,
+      network: "testnet",
+      seed: { mode: "env", envVar: "RESEED_TEST_SEED", testOnly: true },
+      accounts: [
+        { alias: "issuer-a", source: "derived" },
+        { alias: "issuer-b", source: "derived" },
+      ],
+      assets: [
+        { alias: "usdc-a", code: "USDC", issuer: "issuer-a" },
+        { alias: "usdc-b", code: "USDC", issuer: "issuer-b" },
+      ],
+    };
+    const futurenetManifest = { ...testnetManifest, network: "futurenet" };
+
+    const testnetResolved = validateAndResolveManifest(testnetManifest);
+    const futurenetResolved = validateAndResolveManifest(futurenetManifest);
+    expect(testnetResolved.assets.map((a) => a.canonicalIdentity)).toEqual([
+      "USDC@derived:testnet:issuer-a",
+      "USDC@derived:testnet:issuer-b",
+    ]);
+    expect(futurenetResolved.assets.map((a) => a.canonicalIdentity)).toEqual([
+      "USDC@derived:futurenet:issuer-a",
+      "USDC@derived:futurenet:issuer-b",
+    ]);
+
+    const derivedVsExternal = validateAndResolveManifestSafe({
+      version: 1,
+      network: "quickstart",
+      seed: { mode: "inlineTestSeed", value: TEST_ONLY_ROOT_SEED, testOnly: true },
+      accounts: [
+        { alias: "issuer", source: "derived" },
+        { alias: "ext-issuer", source: "external", publicKey: TEST_PK_B },
+      ],
+      assets: [
+        { alias: "usdc-derived", code: "USDC", issuer: "issuer" },
+        { alias: "usdc-ext", code: "USDC", issuer: "ext-issuer" },
+      ],
+    });
+    expect(derivedVsExternal.ok).toBe(false);
+    if (!derivedVsExternal.ok) {
+      expect(
+        derivedVsExternal.diagnostics.some(
+          (d) => d.code === "DUPLICATE_ASSET_IDENTITY" && d.path === "assets[1]",
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it("rejects whitespace-only, padded, and secret-shaped seed values without echoing raw secrets", () => {
+    const malformedStellarSecretShape = `S${"A2B3C4D5E6F".repeat(5)}`;
+    const whitespaceOnlyCases = ["                ", "\t\n                "];
+
+    for (const whitespaceSeed of whitespaceOnlyCases) {
+      const schemaRes = validateManifestSchema({
+        version: 1,
+        network: "quickstart",
+        seed: { mode: "inlineTestSeed", value: whitespaceSeed, testOnly: true },
+        accounts: [{ alias: "deployer", source: "derived" }],
+      });
+      expect(schemaRes.ok).toBe(false);
+      if (!schemaRes.ok) {
+        expect(schemaRes.diagnostics[0]?.code).toBe("INVALID_SEED_CONFIG");
+        expect(schemaRes.diagnostics[0]?.path).toBe("seed.value");
+      }
+
+      expect(() =>
+        validateAndResolveManifest({
+          version: 1,
+          network: "quickstart",
+          seed: { mode: "inlineTestSeed", value: whitespaceSeed, testOnly: true },
+          accounts: [{ alias: "deployer", source: "derived" }],
+        }),
+      ).toThrow(ManifestValidationError);
+    }
+
+    const secretShapedInputs = [
+      TEST_ONLY_FAKE_SECRET,
+      `  ${TEST_ONLY_FAKE_SECRET}\n`,
+      `\t${malformedStellarSecretShape}  `,
+    ];
+
+    for (const secretSeed of secretShapedInputs) {
+      const trimmedSecret = secretSeed.trim();
+      const schemaRes = validateManifestSchema({
+        version: 1,
+        network: "quickstart",
+        seed: { mode: "inlineTestSeed", value: secretSeed, testOnly: false },
+        accounts: [{ alias: "deployer", source: "derived" }],
+      });
+      expect(schemaRes.ok).toBe(false);
+      if (!schemaRes.ok) {
+        expect(schemaRes.diagnostics.some((d) => d.code === "SECRET_NOT_ALLOWED")).toBe(true);
+        const serialized = JSON.stringify(schemaRes.diagnostics);
+        expect(serialized).not.toContain(trimmedSecret);
+        expect(serialized).not.toContain(TEST_ONLY_FAKE_SECRET);
+        expect(serialized).not.toContain(malformedStellarSecretShape);
+      }
+
+      try {
+        validateAndResolveManifest({
+          version: 1,
+          network: "quickstart",
+          seed: { mode: "inlineTestSeed", value: secretSeed, testOnly: true },
+          accounts: [{ alias: "deployer", source: "derived" }],
+        });
+        expect.unreachable("Expected ManifestValidationError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(ManifestValidationError);
+        const validationError = err as ManifestValidationError;
+        expect(validationError.diagnostics.some((d) => d.code === "SECRET_NOT_ALLOWED")).toBe(
+          true,
+        );
+        expect(validationError.message).not.toContain(trimmedSecret);
+        expect(validationError.message).not.toContain(TEST_ONLY_FAKE_SECRET);
+        expect(validationError.message).not.toContain(malformedStellarSecretShape);
+        expect(JSON.stringify(validationError.diagnostics)).not.toContain(trimmedSecret);
+      }
+    }
+  });
+
+  it("enforces UTF-8 byte lengths consistently using runtime-neutral encoding", () => {
+    // "é" is 2 UTF-8 bytes: 7x = 14 bytes (< 16), 8x = 16 bytes (>= 16).
+    const shortUtf8Seed = validateManifestSchema({
+      version: 1,
+      network: "quickstart",
+      seed: { mode: "inlineTestSeed", value: "é".repeat(7), testOnly: true },
+      accounts: [{ alias: "deployer", source: "derived" }],
+    });
+    expect(shortUtf8Seed.ok).toBe(false);
+
+    const exactUtf8Seed = validateManifestSchema({
+      version: 1,
+      network: "quickstart",
+      seed: { mode: "inlineTestSeed", value: "é".repeat(8), testOnly: true },
+      accounts: [{ alias: "deployer", source: "derived" }],
+    });
+    expect(exactUtf8Seed.ok).toBe(true);
+
+    // "🚀" is 4 UTF-8 bytes: 8x = 32 bytes (allowed), 9x = 36 bytes (> 32).
+    const validHomeDomain = validateManifestSchema({
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        {
+          alias: "deployer",
+          source: "external",
+          publicKey: TEST_PK_A,
+          options: { homeDomain: "🚀".repeat(8) },
+        },
+      ],
+    });
+    expect(validHomeDomain.ok).toBe(true);
+
+    const oversizeHomeDomain = validateManifestSchema({
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        {
+          alias: "deployer",
+          source: "external",
+          publicKey: TEST_PK_A,
+          options: { homeDomain: "🚀".repeat(9) },
+        },
+      ],
+    });
+    expect(oversizeHomeDomain.ok).toBe(false);
+    if (!oversizeHomeDomain.ok) {
+      expect(oversizeHomeDomain.diagnostics[0]?.code).toBe("INVALID_HOME_DOMAIN");
+    }
+  });
+
+  it("handles malformed runtime input safely in resolveManifestReferences", () => {
+    for (const invalidRuntimeInput of [
+      null,
+      undefined,
+      123,
+      {},
+      { version: 1, network: "quickstart", accounts: "bad" },
+    ]) {
+      const result = resolveManifestReferences(invalidRuntimeInput as never);
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.diagnostics.length).toBeGreaterThan(0);
+      }
+    }
+  });
 });
+
+function validateAndResolveManifestSafe(raw: unknown) {
+  const schema = validateManifestSchema(raw);
+  if (!schema.ok) return schema;
+  return resolveManifestReferences(schema.manifest);
+}

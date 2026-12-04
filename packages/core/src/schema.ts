@@ -82,6 +82,12 @@ export type ManifestSchemaValidationResult =
   | { readonly ok: true; readonly manifest: ReseedManifest; readonly diagnostics: readonly [] }
   | { readonly ok: false; readonly diagnostics: readonly ManifestDiagnostic[] };
 
+const UTF8_ENCODER = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return UTF8_ENCODER.encode(value).byteLength;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -128,6 +134,15 @@ function validateAliasField(
       "INVALID_ALIAS",
       path,
       "Alias must match ^[a-z][a-z0-9-]{0,63}$ (lowercase letters, digits, hyphens).",
+    );
+    return undefined;
+  }
+  if (value === "native") {
+    addDiag(
+      diagnostics,
+      "INVALID_ALIAS",
+      path,
+      'Alias "native" is reserved for native XLM asset references.',
     );
     return undefined;
   }
@@ -403,7 +418,7 @@ function validateSeedSection(
     );
     return undefined;
   }
-  if (Buffer.byteLength(value, "utf8") < RESEED_KDF_MIN_SEED_BYTES) {
+  if (utf8ByteLength(value) < RESEED_KDF_MIN_SEED_BYTES) {
     addDiag(
       diagnostics,
       "INVALID_SEED_CONFIG",
@@ -798,7 +813,7 @@ function validateAccountOptions(
         `${path}.homeDomain`,
         "homeDomain must be a string.",
       );
-    } else if (Buffer.byteLength(homeDomainRaw, "utf8") > MAX_HOME_DOMAIN_BYTES) {
+    } else if (utf8ByteLength(homeDomainRaw) > MAX_HOME_DOMAIN_BYTES) {
       addDiag(
         diagnostics,
         "INVALID_HOME_DOMAIN",

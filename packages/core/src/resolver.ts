@@ -1,3 +1,4 @@
+import { deriveAccountPublicKey } from "@reseed/stellar";
 import {
   ManifestValidationError,
   createDiagnostic,
@@ -35,12 +36,16 @@ export interface ResolvedTrustline extends ManifestTrustline {
 
 export interface ResolvedPayment extends ManifestPayment {
   readonly index: number;
-  readonly resolvedAsset: { readonly kind: "native" } | { readonly kind: "issued"; readonly asset: ResolvedIssuedAsset };
+  readonly resolvedAsset:
+    | { readonly kind: "native" }
+    | { readonly kind: "issued"; readonly asset: ResolvedIssuedAsset };
 }
 
 export interface ResolvedSacDeclaration extends ManifestSacDeclaration {
   readonly index: number;
-  readonly resolvedAsset: { readonly kind: "native" } | { readonly kind: "issued"; readonly asset: ResolvedIssuedAsset };
+  readonly resolvedAsset:
+    | { readonly kind: "native" }
+    | { readonly kind: "issued"; readonly asset: ResolvedIssuedAsset };
 }
 
 /**
@@ -112,13 +117,7 @@ function resolveTypedAlias(
   return match;
 }
 
-/**
- * Performs cross-resource reference resolution on a schema-valid {@link ReseedManifest}.
- * Detects missing references, wrong resource types, ambiguous references, duplicate
- * identifiers/identities, prohibited self-references, and missing root seed config,
- * while preserving original declaration order.
- */
-export function resolveManifestReferences(manifest: ReseedManifest): ManifestResolutionResult {
+function resolveValidatedManifestReferences(manifest: ReseedManifest): ManifestResolutionResult {
   const diagnostics: ManifestDiagnostic[] = [];
   const symbolsByAlias = new Map<string, DeclaredSymbol[]>();
 
@@ -137,7 +136,7 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
     }
   };
 
-  // 1. Register all declared aliases in deterministic declaration order.
+  // 1. Register all declared aliases in deterministic declaration order across all namespaces.
   manifest.accounts.forEach((account, index) => {
     registerSymbol({
       kind: "account",
@@ -196,21 +195,71 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
     );
   }
 
-  // 3. Validate account-to-account references, duplicate external public keys, and signers.
-  const seenExternalPublicKeys = new Map<string, string>();
+  // Precompute known public keys & canonical ledger account identities (external + inlineTestSeed derived).
+  const knownPublicKeyByAlias = new Map<string, string>();
+  const canonicalAccountIdentityByAlias = new Map<string, string>();
+
+  manifest.accounts.forEach((account) => {
+    if (account.source === "external") {
+      if (!knownPublicKeyByAlias.has(account.alias)) {
+        knownPublicKeyByAlias.set(account.alias, account.publicKey);
+      }
+      if (!canonicalAccountIdentityByAlias.has(account.alias)) {
+        canonicalAccountIdentityByAlias.set(account.alias, `account:${account.publicKey}`);
+      }
+      return;
+    }
+
+    if (manifest.seed?.mode === "inlineTestSeed") {
+      const derived = deriveAccountPublicKey({
+        rootSeed: manifest.seed.value,
+        network: manifest.network,
+        alias: account.alias,
+      });
+      if (!knownPublicKeyByAlias.has(account.alias)) {
+        knownPublicKeyByAlias.set(account.alias, derived.publicKey);
+      }
+      if (!canonicalAccountIdentityByAlias.has(account.alias)) {
+        canonicalAccountIdentityByAlias.set(account.alias, `account:${derived.publicKey}`);
+      }
+      return;
+    }
+
+    if (!canonicalAccountIdentityByAlias.has(account.alias)) {
+      // When root entropy is referenced by env var (unloaded at schema/resolver time),
+      // `reseed-kdf-v1` guarantees unique ledger public keys per (network, alias).
+      canonicalAccountIdentityByAlias.set(
+        account.alias,
+        `derived:${manifest.network}:${account.alias}`,
+      );
+    }
+  });
+
+  // 3. Validate account-to-account references, duplicate known public keys, and signers.
+  const seenKnownPublicKeys = new Map<string, string>();
   const resolvedAccounts = manifest.accounts.map((account, index) => {
     const accountPath = `accounts[${String(index)}]`;
-    if (account.source === "external") {
-      const priorPath = seenExternalPublicKeys.get(account.publicKey);
+    const knownPk =
+      account.source === "external"
+        ? account.publicKey
+        : manifest.seed?.mode === "inlineTestSeed"
+          ? knownPublicKeyByAlias.get(account.alias)
+          : undefined;
+
+    if (knownPk !== undefined) {
+      const priorPath = seenKnownPublicKeys.get(knownPk);
       if (priorPath !== undefined) {
         addDiag(
           diagnostics,
           "DUPLICATE_PUBLIC_KEY",
-          `${accountPath}.publicKey`,
-          `Duplicate external public key (already declared at ${priorPath}).`,
+          account.source === "external" ? `${accountPath}.publicKey` : `${accountPath}.alias`,
+          `Duplicate Stellar public key across accounts (already declared at ${priorPath}).`,
         );
       } else {
-        seenExternalPublicKeys.set(account.publicKey, `${accountPath}.publicKey`);
+        seenKnownPublicKeys.set(
+          knownPk,
+          account.source === "external" ? `${accountPath}.publicKey` : `${accountPath}.alias`,
+        );
       }
     }
 
@@ -271,9 +320,19 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
               `Account "${account.alias}" cannot reference itself as a secondary signer.`,
             );
           }
-          signerIdentity = `account:${signer.alias}`;
+          const targetPk = target !== undefined ? knownPublicKeyByAlias.get(target.alias) : undefined;
+          if (targetPk !== undefined && knownPk !== undefined && targetPk === knownPk) {
+            addDiag(
+              diagnostics,
+              "SELF_REFERENCE",
+              `${signerPath}.alias`,
+              `Account "${account.alias}" cannot reference an alias resolving to its own master public key.`,
+            );
+          }
+          signerIdentity =
+            targetPk !== undefined ? `ed25519:${targetPk}` : `account:${signer.alias}`;
         } else if (signer.type === "ed25519PublicKey") {
-          if (account.source === "external" && signer.publicKey === account.publicKey) {
+          if (knownPk !== undefined && signer.publicKey === knownPk) {
             addDiag(
               diagnostics,
               "SELF_REFERENCE",
@@ -305,13 +364,6 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
   });
 
   // 4. Resolve issued assets & detect duplicate canonical asset identities.
-  const accountByAlias = new Map<string, ManifestAccount>();
-  for (const acc of manifest.accounts) {
-    if (!accountByAlias.has(acc.alias)) {
-      accountByAlias.set(acc.alias, acc);
-    }
-  }
-
   const seenAssetIdentities = new Map<string, string>();
   const resolvedAssetsByAlias = new Map<string, ResolvedIssuedAsset>();
   const resolvedAssets: ResolvedIssuedAsset[] = [];
@@ -326,18 +378,12 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
       diagnostics,
     );
 
-    let issuerKey = `unresolved:${asset.issuer}`;
-    if (issuerSym !== undefined) {
-      const issuerAccount = accountByAlias.get(issuerSym.alias);
-      if (issuerAccount !== undefined) {
-        issuerKey =
-          issuerAccount.source === "external"
-            ? `external:${issuerAccount.publicKey}`
-            : `derived:${issuerAccount.alias}`;
-      }
-    }
+    const issuerIdentity =
+      issuerSym !== undefined
+        ? (canonicalAccountIdentityByAlias.get(issuerSym.alias) ?? `unresolved:${asset.issuer}`)
+        : `unresolved:${asset.issuer}`;
 
-    const canonicalIdentity = `${asset.code}@${issuerKey}`;
+    const canonicalIdentity = `${asset.code}@${issuerIdentity}`;
     const priorAssetPath = seenAssetIdentities.get(canonicalIdentity);
     if (priorAssetPath !== undefined) {
       addDiag(
@@ -352,12 +398,17 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
 
     const resolvedAsset: ResolvedIssuedAsset = { ...asset, index, canonicalIdentity };
     resolvedAssets.push(resolvedAsset);
-    if (!resolvedAssetsByAlias.has(asset.alias)) {
+    const aliasMatches = symbolsByAlias.get(asset.alias);
+    if (
+      aliasMatches !== undefined &&
+      aliasMatches.length === 1 &&
+      aliasMatches[0]?.kind === "asset"
+    ) {
       resolvedAssetsByAlias.set(asset.alias, resolvedAsset);
     }
   });
 
-  // 5. Resolve trustlines & enforce uniqueness + non-self-issuance.
+  // 5. Resolve trustlines using resolved account & canonical asset identities.
   const seenTrustlines = new Map<string, string>();
   const resolvedTrustlines: ResolvedTrustline[] = [];
 
@@ -378,7 +429,16 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
       diagnostics,
     );
 
-    const pairKey = `${trustline.account}->${trustline.asset}`;
+    const holderIdentity =
+      holderSym !== undefined
+        ? (canonicalAccountIdentityByAlias.get(holderSym.alias) ?? `unresolved:${trustline.account}`)
+        : `unresolved:${trustline.account}`;
+    const resolvedAsset =
+      assetSym !== undefined ? resolvedAssetsByAlias.get(assetSym.alias) : undefined;
+    const assetIdentity =
+      resolvedAsset !== undefined ? resolvedAsset.canonicalIdentity : `unresolved:${trustline.asset}`;
+
+    const pairKey = `${holderIdentity}->${assetIdentity}`;
     const priorTl = seenTrustlines.get(pairKey);
     if (priorTl !== undefined) {
       addDiag(
@@ -391,19 +451,19 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
       seenTrustlines.set(pairKey, tlPath);
     }
 
-    const resolvedAsset =
-      assetSym !== undefined ? resolvedAssetsByAlias.get(assetSym.alias) : undefined;
-    if (
-      holderSym !== undefined &&
-      resolvedAsset !== undefined &&
-      holderSym.alias === resolvedAsset.issuer
-    ) {
-      addDiag(
-        diagnostics,
-        "SELF_REFERENCE",
-        `${tlPath}.account`,
-        `Issuer account "${holderSym.alias}" cannot create a trustline to its own issued asset "${resolvedAsset.alias}".`,
-      );
+    if (holderSym !== undefined && resolvedAsset !== undefined) {
+      const issuerIdentity = canonicalAccountIdentityByAlias.get(resolvedAsset.issuer);
+      if (
+        holderSym.alias === resolvedAsset.issuer ||
+        (issuerIdentity !== undefined && holderIdentity === issuerIdentity)
+      ) {
+        addDiag(
+          diagnostics,
+          "SELF_REFERENCE",
+          `${tlPath}.account`,
+          `Issuer account "${holderSym.alias}" cannot create a trustline to its own issued asset "${resolvedAsset.alias}".`,
+        );
+      }
     }
 
     if (resolvedAsset !== undefined) {
@@ -430,13 +490,17 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
       diagnostics,
     );
 
-    if (fromSym !== undefined && toSym !== undefined && fromSym.alias === toSym.alias) {
-      addDiag(
-        diagnostics,
-        "SELF_REFERENCE",
-        `${paymentPath}.to`,
-        `Payment source and destination cannot both reference account "${fromSym.alias}".`,
-      );
+    if (fromSym !== undefined && toSym !== undefined) {
+      const fromId = canonicalAccountIdentityByAlias.get(fromSym.alias);
+      const toId = canonicalAccountIdentityByAlias.get(toSym.alias);
+      if (fromSym.alias === toSym.alias || (fromId !== undefined && fromId === toId)) {
+        addDiag(
+          diagnostics,
+          "SELF_REFERENCE",
+          `${paymentPath}.to`,
+          `Payment source and destination cannot both resolve to account "${fromSym.alias}".`,
+        );
+      }
     }
 
     let resolvedAssetRef:
@@ -545,6 +609,20 @@ export function resolveManifestReferences(manifest: ReseedManifest): ManifestRes
 }
 
 /**
+ * Performs cross-resource reference resolution on a {@link ReseedManifest}.
+ * Defensively validates runtime shape via {@link validateManifestSchema} before
+ * resolving references so invalid runtime inputs cleanly return diagnostics
+ * rather than throwing unhandled TypeErrors.
+ */
+export function resolveManifestReferences(manifest: ReseedManifest): ManifestResolutionResult {
+  const schemaCheck = validateManifestSchema(manifest);
+  if (!schemaCheck.ok) {
+    return { ok: false, diagnostics: schemaCheck.diagnostics };
+  }
+  return resolveValidatedManifestReferences(schemaCheck.manifest);
+}
+
+/**
  * Runs strict schema validation followed by cross-resource reference resolution,
  * throwing {@link ManifestValidationError} if either stage produces diagnostics.
  */
@@ -553,7 +631,7 @@ export function validateAndResolveManifest(raw: unknown): ResolvedManifest {
   if (!schemaResult.ok) {
     throw new ManifestValidationError(schemaResult.diagnostics);
   }
-  const resolutionResult = resolveManifestReferences(schemaResult.manifest);
+  const resolutionResult = resolveValidatedManifestReferences(schemaResult.manifest);
   if (!resolutionResult.ok) {
     throw new ManifestValidationError(resolutionResult.diagnostics);
   }
