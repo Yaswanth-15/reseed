@@ -1,0 +1,211 @@
+import { parseArgs } from "node:util";
+import { CLI_EXIT_CODES } from "./exit-codes.js";
+import { CliOperationError } from "./io.js";
+
+export const CLI_VERSION = "0.1.0" as const;
+
+export const SUPPORTED_CLI_COMMANDS = ["validate", "plan", "seed", "verify"] as const;
+export type CliCommandName = (typeof SUPPORTED_CLI_COMMANDS)[number];
+
+export type ParsedCliAction =
+  | { readonly kind: "help" }
+  | { readonly kind: "version" }
+  | {
+      readonly kind: "command";
+      readonly command: CliCommandName;
+      readonly manifestPath: string;
+      readonly json: boolean;
+      readonly rpcUrl?: string;
+      readonly friendbotUrl?: string;
+      readonly checkpointPath?: string;
+      readonly writeCheckpointPath?: string;
+      readonly dryRun: boolean;
+    };
+
+export const CLI_USAGE_TEXT = `Reseed CLI (${CLI_VERSION}) — Deterministic, RPC-only Stellar/Soroban fixture seeder
+
+Usage:
+  reseed <command> [options] <manifest.json>
+  reseed <command> --manifest <manifest.json> [options]
+
+Commands:
+  validate    Validate manifest schema and cross-resource references (offline)
+  plan        Build deterministic DAG execution plan (offline; optional --checkpoint RPC check)
+  seed        Reconcile ledger, run Friendbot funding, and build unsigned Phase 1 transactions
+  verify      Reconcile desired manifest against Stellar RPC ledger state and reset baseline
+
+Options:
+  -m, --manifest <path>          Path to manifest JSON file
+      --json                     Emit machine-readable JSON output to stdout
+      --rpc-url <url>            Override Stellar RPC endpoint URL
+      --friendbot-url <url>      Override Friendbot faucet endpoint URL (seed only)
+      --checkpoint <path>        Prior LedgerCheckpoint JSON file for reset detection
+      --write-checkpoint <path>  Save observed LedgerCheckpoint JSON (seed/verify)
+      --dry-run                  Preview seed reconciliation & unsigned XDR without Friendbot calls
+  -h, --help                     Show this help message
+  -v, --version                  Show CLI version
+
+Exit Codes:
+  0  Success (valid manifest / plan / verified converged ledger)
+  1  Internal unexpected error
+  2  Invalid CLI usage or flags
+  3  Manifest validation, reference, mainnet refusal, or DAG plan error
+  4  File I/O, checkpoint parse, RPC/Friendbot failure, or missing env root seed
+  5  Reconciliation mismatch (missing, drifted, or unverifiable unknown state)
+  6  Network reset conflict or suspected reset detected
+  7  Pending on-chain actions require signing/RPC submission (unsupported in Phase 1 @reseed/stellar)
+`;
+
+function isCliCommandName(value: string): value is CliCommandName {
+  return (SUPPORTED_CLI_COMMANDS as readonly string[]).includes(value);
+}
+
+/**
+ * Strictly parses CLI arguments without mutating global process state or allowing
+ * unknown flags or conflicting positional/flag manifest paths.
+ */
+export function parseCliArgs(argv: readonly string[]): ParsedCliAction {
+  let parsed: ReturnType<typeof parseArgs>;
+  try {
+    parsed = parseArgs({
+      args: [...argv],
+      allowPositionals: true,
+      strict: true,
+      options: {
+        manifest: { type: "string", short: "m" },
+        json: { type: "boolean", default: false },
+        "rpc-url": { type: "string" },
+        "friendbot-url": { type: "string" },
+        checkpoint: { type: "string" },
+        "write-checkpoint": { type: "string" },
+        "dry-run": { type: "boolean", default: false },
+        help: { type: "boolean", short: "h", default: false },
+        version: { type: "boolean", short: "v", default: false },
+      },
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "Invalid CLI arguments.";
+    throw new CliOperationError(CLI_EXIT_CODES.USAGE_ERROR, "INVALID_CLI_ARGS", detail);
+  }
+
+  if (parsed.values["help"] === true) {
+    return { kind: "help" };
+  }
+  if (parsed.values["version"] === true) {
+    return { kind: "version" };
+  }
+
+  const [rawCommand, ...restPositionals] = parsed.positionals;
+  if (rawCommand === undefined) {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.USAGE_ERROR,
+      "MISSING_COMMAND",
+      `Missing command. Expected one of: ${SUPPORTED_CLI_COMMANDS.join(", ")}. Run "reseed --help".`,
+    );
+  }
+  if (!isCliCommandName(rawCommand)) {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.USAGE_ERROR,
+      "UNKNOWN_COMMAND",
+      `Unknown command "${rawCommand}". Expected one of: ${SUPPORTED_CLI_COMMANDS.join(", ")}.`,
+    );
+  }
+
+  if (restPositionals.length > 1) {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.USAGE_ERROR,
+      "UNEXPECTED_ARGUMENTS",
+      `Unexpected extra positional argument "${restPositionals[1] ?? ""}".`,
+    );
+  }
+
+  const flagManifest =
+    typeof parsed.values["manifest"] === "string" ? parsed.values["manifest"] : undefined;
+  const positionalManifest = restPositionals[0];
+  if (
+    flagManifest !== undefined &&
+    positionalManifest !== undefined &&
+    flagManifest !== positionalManifest
+  ) {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.USAGE_ERROR,
+      "CONFLICTING_MANIFEST_ARG",
+      "Specify manifest path either via --manifest or as a positional argument, not both.",
+    );
+  }
+
+  const manifestPath = flagManifest ?? positionalManifest;
+  if (manifestPath === undefined || manifestPath.trim().length === 0) {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.USAGE_ERROR,
+      "MISSING_MANIFEST_PATH",
+      `Command "${rawCommand}" requires a manifest JSON file path.`,
+    );
+  }
+
+  const rpcUrl =
+    typeof parsed.values["rpc-url"] === "string" ? parsed.values["rpc-url"] : undefined;
+  const friendbotUrl =
+    typeof parsed.values["friendbot-url"] === "string"
+      ? parsed.values["friendbot-url"]
+      : undefined;
+  const checkpointPath =
+    typeof parsed.values["checkpoint"] === "string" ? parsed.values["checkpoint"] : undefined;
+  const writeCheckpointPath =
+    typeof parsed.values["write-checkpoint"] === "string"
+      ? parsed.values["write-checkpoint"]
+      : undefined;
+  const dryRun = parsed.values["dry-run"] === true;
+  const json = parsed.values["json"] === true;
+
+  if (rawCommand === "validate") {
+    if (
+      rpcUrl !== undefined ||
+      friendbotUrl !== undefined ||
+      checkpointPath !== undefined ||
+      writeCheckpointPath !== undefined ||
+      dryRun
+    ) {
+      throw new CliOperationError(
+        CLI_EXIT_CODES.USAGE_ERROR,
+        "UNSUPPORTED_FLAG_FOR_COMMAND",
+        'Command "validate" is offline and only accepts --manifest / <path> and --json.',
+      );
+    }
+  } else if (rawCommand === "plan") {
+    if (friendbotUrl !== undefined || writeCheckpointPath !== undefined || dryRun) {
+      throw new CliOperationError(
+        CLI_EXIT_CODES.USAGE_ERROR,
+        "UNSUPPORTED_FLAG_FOR_COMMAND",
+        'Command "plan" does not accept --friendbot-url, --write-checkpoint, or --dry-run.',
+      );
+    }
+    if (rpcUrl !== undefined && checkpointPath === undefined) {
+      throw new CliOperationError(
+        CLI_EXIT_CODES.USAGE_ERROR,
+        "UNSUPPORTED_FLAG_FOR_COMMAND",
+        'Command "plan" only queries RPC when --checkpoint is provided for reset checking.',
+      );
+    }
+  } else if (rawCommand === "verify") {
+    if (friendbotUrl !== undefined || dryRun) {
+      throw new CliOperationError(
+        CLI_EXIT_CODES.USAGE_ERROR,
+        "UNSUPPORTED_FLAG_FOR_COMMAND",
+        'Command "verify" is read-only and does not accept --friendbot-url or --dry-run.',
+      );
+    }
+  }
+
+  return {
+    kind: "command",
+    command: rawCommand,
+    manifestPath,
+    json,
+    ...(rpcUrl !== undefined ? { rpcUrl } : {}),
+    ...(friendbotUrl !== undefined ? { friendbotUrl } : {}),
+    ...(checkpointPath !== undefined ? { checkpointPath } : {}),
+    ...(writeCheckpointPath !== undefined ? { writeCheckpointPath } : {}),
+    dryRun,
+  };
+}

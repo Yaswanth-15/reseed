@@ -6,7 +6,8 @@
     "outDir": "dist"
   },
   "references": [
-    { "path": "../../packages/core" }
+    { "path": "../../packages/core" },
+    { "path": "../../packages/stellar" }
   ],
   "include": ["src/**/*.ts"]
 }

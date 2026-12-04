@@ -1,0 +1,62 @@
+# `@reseed/cli`
+
+Command-line interface (`reseed`) for validating manifests, planning deterministic seeding DAGs, reconciling ledger state via Stellar RPC, detecting network resets, and running safe Phase 1 operations without directly importing `@stellar/stellar-sdk`.
+
+## Supported Commands
+
+All commands target `quickstart`, `testnet`, and `futurenet` exclusively (mainnet is refused) and never log, print, or persist root seeds or Stellar `S...` secret keys.
+
+### `reseed validate <manifest.json>`
+
+Validates manifest v1 JSON syntax, schema rules, mainnet refusal, and cross-resource references offline.
+
+```bash
+reseed validate manifest.json
+reseed validate --manifest manifest.json --json
+```
+
+### `reseed plan <manifest.json>`
+
+Builds a deterministic dependency-ordered DAG execution plan (waves + dependencies) offline. Passing `--checkpoint <path>` optionally inspects live RPC metadata (`getNetwork`, `getLatestLedger`, `getHealth`) for reset detection.
+
+```bash
+reseed plan manifest.json
+reseed plan manifest.json --checkpoint baseline.json --rpc-url http://localhost:8000/rpc --json
+```
+
+### `reseed verify <manifest.json>`
+
+Reconciles desired manifest resources against live Stellar RPC ledger state (`getAccountEntry`, `getTrustlineEntry`, `getContractDataEntry`), optionally comparing a prior `--checkpoint <path>` and saving an updated non-sensitive checkpoint via `--write-checkpoint <path>`. Never signs or submits transactions.
+
+- Handles RPC failures and missing `env` seeds conservatively (`unknown`, never `missing`).
+- Classifies manifest `payments[]` conservatively as `unknown` (`PAYMENT_UNVERIFIABLE`), exiting non-zero until verified transaction-history or idempotency support exists.
+- Never overwrites `--write-checkpoint` when a network reset conflict, inconclusive reset check, incomplete RPC observation, or unknown reconciliation state occurs. Writes checkpoints atomically via temporary file + rename.
+
+```bash
+reseed verify manifest.json --rpc-url http://localhost:8000/rpc --checkpoint baseline.json --write-checkpoint baseline.json --json
+```
+
+### `reseed seed <manifest.json>`
+
+1. Validates, resolves, plans, and reconciles ledger state (aborting cleanly on reset signals or RPC/seed failures).
+2. Builds unsigned, unsubmitted Base64 `TransactionEnvelope` XDRs (`signed: false`, `submitted: false`) via `@reseed/stellar` for pending non-Friendbot operations (`createAccount`, `setOptions`, `changeTrust`, `deploySac`), distinguishing legitimate precursor-pending deferrals from explicit builder failures (`UNSIGNED_TX_BUILD_FAILED`).
+3. With `--dry-run`, exits `0` only when no blocking unresolved/unknown states, reset signals, RPC/seed errors, or builder failures exist (without calling Friendbot or writing files).
+4. Without `--dry-run`, funds missing Friendbot accounts (`FriendbotClient` with Quickstart 502/503 warmup retry) and verifies both the Friendbot response and returned on-ledger `AccountEntry.accountId` match the requested public key via RPC `getAccountEntry`. If non-Friendbot on-chain transactions remain pending, exits with code `7` (`UNSUPPORTED_EXECUTION`) because signing and RPC `sendTransaction`/`pollTransaction` remain excluded from Phase 1 `@reseed/stellar`.
+
+```bash
+reseed seed manifest.json --dry-run --json
+reseed seed manifest.json --friendbot-url http://localhost:8000/friendbot --write-checkpoint baseline.json --json
+```
+
+## Stable Exit Codes
+
+| Code | Name | Meaning |
+|---|---|---|
+| `0` | `SUCCESS` | Validation/plan/dry-run/verification/Friendbot seed succeeded with converged state |
+| `1` | `INTERNAL_ERROR` | Unexpected runtime error (sanitized) |
+| `2` | `USAGE_ERROR` | Invalid CLI syntax, unknown command/flag, or missing manifest path |
+| `3` | `VALIDATION_ERROR` | Invalid JSON syntax, manifest schema/reference error, mainnet refusal, or DAG cycle |
+| `4` | `RPC_OR_IO_ERROR` | File I/O failure, invalid checkpoint JSON, RPC/Friendbot failure, network mismatch, or missing `env` seed |
+| `5` | `RECONCILIATION_MISMATCH` | Verification found `missing`, `drifted`, or `unknown` resources (including unverifiable payments) |
+| `6` | `RESET_DETECTED` | Conflicting history or suspected reset detected against `--checkpoint` |
+| `7` | `UNSUPPORTED_EXECUTION` | Live `seed` requires transaction signing and RPC submission not yet implemented in Phase 1 `@reseed/stellar` |
