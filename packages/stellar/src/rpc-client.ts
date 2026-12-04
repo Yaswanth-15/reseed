@@ -484,25 +484,37 @@ export class StellarRpcClient {
         };
       case "ERROR": {
         const evidence = extractTransactionResultEvidenceInternal(response.errorResult);
-        if (evidence !== null) {
+        if (evidence === null) {
           return {
             ...baseMetadata,
             ...latestLedgerField,
-            outcome: "failed",
-            ambiguous: false,
+            outcome: "unknown",
+            ambiguous: true,
+            sendStatus: "ERROR",
+            diagnostic: `RPC returned status ERROR without reliable TransactionResult XDR evidence; outcome is classified conservatively as unknown. Check getTransaction(${decoded.txHash}) or reconcile ledger before retrying.`,
+          };
+        }
+        if (evidence.resultCode === "txSuccess") {
+          return {
+            ...baseMetadata,
+            ...latestLedgerField,
+            outcome: "unknown",
+            ambiguous: true,
             sendStatus: "ERROR",
             resultXdr: evidence.resultXdr,
             resultCode: evidence.resultCode,
-            diagnostic: `Transaction rejected by Stellar RPC (status ERROR, result ${evidence.resultCode}).`,
+            diagnostic: `RPC returned status ERROR with contradictory TransactionResult code txSuccess; outcome is classified conservatively as unknown. Check getTransaction(${decoded.txHash}) or reconcile ledger before retrying.`,
           };
         }
         return {
           ...baseMetadata,
           ...latestLedgerField,
-          outcome: "unknown",
-          ambiguous: true,
+          outcome: "failed",
+          ambiguous: false,
           sendStatus: "ERROR",
-          diagnostic: `RPC returned status ERROR without reliable TransactionResult XDR evidence; outcome is classified conservatively as unknown. Check getTransaction(${decoded.txHash}) or reconcile ledger before retrying.`,
+          resultXdr: evidence.resultXdr,
+          resultCode: evidence.resultCode,
+          diagnostic: `Transaction rejected by Stellar RPC (status ERROR, result ${evidence.resultCode}).`,
         };
       }
       default: {
@@ -577,74 +589,22 @@ export class StellarRpcClient {
           ...latestLedgerField,
           diagnostic: `Transaction ${normalizedHash} returned NOT_FOUND; it may still be pending or outside RPC retention. NOT_FOUND is not proof it was never submitted.`,
         };
-      case rpc.Api.GetTransactionStatus.SUCCESS: {
-        const evidence = extractTransactionResultEvidenceInternal(response.resultXdr);
-        const envelopeXdr = extractEnvelopeBase64Internal(response.envelopeXdr);
-        if (evidence === null) {
-          return {
-            outcome: "unknown",
-            ambiguous: true,
-            network: this.config.name,
-            txHash: normalizedHash,
-            getStatus: "SUCCESS",
-            ...latestLedgerField,
-            ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
-            diagnostic: `getTransaction reported SUCCESS without valid TransactionResult XDR evidence; classified conservatively as unknown.`,
-          };
-        }
-        return {
-          outcome: "success",
-          ambiguous: false,
-          network: this.config.name,
-          txHash: normalizedHash,
-          getStatus: "SUCCESS",
-          ...latestLedgerField,
-          ...(typeof response.ledger === "number" ? { ledger: response.ledger } : {}),
-          ...(typeof response.createdAt === "number" ? { createdAt: response.createdAt } : {}),
-          ...(typeof response.applicationOrder === "number"
-            ? { applicationOrder: response.applicationOrder }
-            : {}),
-          ...(typeof response.feeBump === "boolean" ? { feeBump: response.feeBump } : {}),
-          resultXdr: evidence.resultXdr,
-          resultCode: evidence.resultCode,
-          ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
-          diagnostic: `Transaction ${normalizedHash} confirmed on ledger ${String(response.ledger)} (${evidence.resultCode}).`,
-        };
-      }
-      case rpc.Api.GetTransactionStatus.FAILED: {
-        const evidence = extractTransactionResultEvidenceInternal(response.resultXdr);
-        const envelopeXdr = extractEnvelopeBase64Internal(response.envelopeXdr);
-        if (evidence === null) {
-          return {
-            outcome: "unknown",
-            ambiguous: true,
-            network: this.config.name,
-            txHash: normalizedHash,
-            getStatus: "FAILED",
-            ...latestLedgerField,
-            ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
-            diagnostic: `getTransaction reported FAILED without reliable TransactionResult XDR evidence; classified conservatively as unknown.`,
-          };
-        }
-        return {
-          outcome: "failed",
-          ambiguous: false,
-          network: this.config.name,
-          txHash: normalizedHash,
-          getStatus: "FAILED",
-          ...latestLedgerField,
-          ...(typeof response.ledger === "number" ? { ledger: response.ledger } : {}),
-          ...(typeof response.createdAt === "number" ? { createdAt: response.createdAt } : {}),
-          ...(typeof response.applicationOrder === "number"
-            ? { applicationOrder: response.applicationOrder }
-            : {}),
-          ...(typeof response.feeBump === "boolean" ? { feeBump: response.feeBump } : {}),
-          resultXdr: evidence.resultXdr,
-          resultCode: evidence.resultCode,
-          ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
-          diagnostic: `Transaction ${normalizedHash} failed on ledger ${String(response.ledger)} (${evidence.resultCode}).`,
-        };
-      }
+      case rpc.Api.GetTransactionStatus.SUCCESS:
+        return classifyTerminalGetTransactionResponse(
+          this.config.name,
+          normalizedHash,
+          "SUCCESS",
+          response,
+          latestLedgerField,
+        );
+      case rpc.Api.GetTransactionStatus.FAILED:
+        return classifyTerminalGetTransactionResponse(
+          this.config.name,
+          normalizedHash,
+          "FAILED",
+          response,
+          latestLedgerField,
+        );
       default: {
         const unexpectedStatus: string = String((response as { status?: unknown }).status);
         return {
@@ -767,6 +727,72 @@ export function createRpcClientWithAdapter(
     ...(runtimeHooks !== undefined ? { [INTERNAL_RUNTIME_SYMBOL]: runtimeHooks } : {}),
   };
   return new StellarRpcClient(network, internalOptions);
+}
+
+function classifyTerminalGetTransactionResponse(
+  network: SupportedNetwork,
+  txHash: string,
+  expectedStatus: "SUCCESS" | "FAILED",
+  response: rpc.Api.GetSuccessfulTransactionResponse | rpc.Api.GetFailedTransactionResponse,
+  latestLedgerField: { readonly latestLedger?: number },
+): TransactionObservationResult {
+  const evidence = extractTransactionResultEvidenceInternal(response.resultXdr);
+  const envelopeXdr = extractEnvelopeBase64Internal(response.envelopeXdr);
+
+  if (evidence === null) {
+    return {
+      outcome: "unknown",
+      ambiguous: true,
+      network,
+      txHash,
+      getStatus: expectedStatus,
+      ...latestLedgerField,
+      ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
+      diagnostic: `getTransaction reported ${expectedStatus} without reliable TransactionResult XDR evidence; classified conservatively as unknown.`,
+    };
+  }
+
+  const agrees =
+    expectedStatus === "SUCCESS"
+      ? evidence.resultCode === "txSuccess"
+      : evidence.resultCode !== "txSuccess";
+
+  if (!agrees) {
+    return {
+      outcome: "unknown",
+      ambiguous: true,
+      network,
+      txHash,
+      getStatus: expectedStatus,
+      ...latestLedgerField,
+      resultXdr: evidence.resultXdr,
+      resultCode: evidence.resultCode,
+      ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
+      diagnostic: `getTransaction reported ${expectedStatus} with contradictory TransactionResult code ${evidence.resultCode}; classified conservatively as unknown.`,
+    };
+  }
+
+  const outcome = expectedStatus === "SUCCESS" ? ("success" as const) : ("failed" as const);
+  const verb = expectedStatus === "SUCCESS" ? "confirmed" : "failed";
+
+  return {
+    outcome,
+    ambiguous: false,
+    network,
+    txHash,
+    getStatus: expectedStatus,
+    ...latestLedgerField,
+    ...(typeof response.ledger === "number" ? { ledger: response.ledger } : {}),
+    ...(typeof response.createdAt === "number" ? { createdAt: response.createdAt } : {}),
+    ...(typeof response.applicationOrder === "number"
+      ? { applicationOrder: response.applicationOrder }
+      : {}),
+    ...(typeof response.feeBump === "boolean" ? { feeBump: response.feeBump } : {}),
+    resultXdr: evidence.resultXdr,
+    resultCode: evidence.resultCode,
+    ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
+    diagnostic: `Transaction ${txHash} ${verb} on ledger ${String(response.ledger)} (${evidence.resultCode}).`,
+  };
 }
 
 function coerceRpcString(value: unknown): string {

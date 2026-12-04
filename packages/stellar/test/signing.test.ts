@@ -974,4 +974,227 @@ describe("packages/stellar in-memory signing and bounded RPC submission (P2-2)",
       expect(errWithCause.cause).toBeUndefined();
     }
   });
+
+  it("classifies contradictory RPC status and TransactionResult XDR combinations conservatively as unknown while matching terminal outcomes stay deterministic", async () => {
+    const deployer = deriveAccountPublicKey({
+      rootSeed: TEST_ONLY_ROOT_SEED,
+      network: "testnet",
+      alias: "deployer",
+    });
+    const unsigned = await buildSetOptionsTransaction({
+      network: "testnet",
+      sourceAccount: { kind: "snapshot", accountId: deployer.publicKey, sequence: "70" },
+      homeDomain: "contradict.reseed.test",
+    });
+    const signed = signTransactionInMemory({
+      network: "testnet",
+      transactionXdr: unsigned.transactionXdr,
+      signers: [{ kind: "derived", alias: "deployer", rootSeed: TEST_ONLY_ROOT_SEED }],
+    });
+    const envXdr = new Transaction(signed.transactionXdr, Networks.TESTNET).toEnvelope();
+
+    // 1. sendTransaction status ERROR with contradictory txSuccess result -> unknown (not failed).
+    const sendContradictSpy = vi.fn<NonNullable<RpcServerAdapter["sendTransaction"]>>(() =>
+      Promise.resolve({
+        status: "ERROR",
+        hash: signed.txHash,
+        latestLedger: 300,
+        latestLedgerCloseTime: 1_700_000_200,
+        errorResult: makeTxResultXdr("txSuccess"),
+      }),
+    );
+    const sendContradictClient = createRpcClientWithAdapter(
+      "testnet",
+      makeBaseRpcAdapter("testnet", { sendTransaction: sendContradictSpy }),
+    );
+    const sendContradictRes = await sendContradictClient.submitAndPollTransaction({
+      signedTransactionXdr: signed.transactionXdr,
+    });
+    expect(sendContradictSpy).toHaveBeenCalledTimes(1);
+    expect(sendContradictRes.outcome).toBe("unknown");
+    expect(sendContradictRes.ambiguous).toBe(true);
+    expect(sendContradictRes.resubmissionProhibited).toBe(true);
+    expect(sendContradictRes.sendStatus).toBe("ERROR");
+    expect(sendContradictRes.resultCode).toBe("txSuccess");
+    expect(sendContradictRes.pollAttempts).toBe(0);
+
+    // 2. getTransaction SUCCESS with non-txSuccess results (txFailed, txBadSeq) -> unknown (via direct getTransactionStatus + submitAndPollTransaction).
+    for (const badCode of ["txFailed", "txBadSeq"] as const) {
+      const sendSpy = vi.fn<NonNullable<RpcServerAdapter["sendTransaction"]>>(() =>
+        Promise.resolve({
+          status: "PENDING",
+          hash: signed.txHash,
+          latestLedger: 301,
+          latestLedgerCloseTime: 1_700_000_205,
+        }),
+      );
+      const client = createRpcClientWithAdapter(
+        "testnet",
+        makeBaseRpcAdapter("testnet", {
+          sendTransaction: sendSpy,
+          getTransaction: (hash) =>
+            Promise.resolve({
+              status: "SUCCESS" as never,
+              txHash: hash,
+              latestLedger: 302,
+              latestLedgerCloseTime: 1_700_000_210,
+              oldestLedger: 1,
+              oldestLedgerCloseTime: 1_699_990_000,
+              ledger: 302,
+              createdAt: 1_700_000_210,
+              applicationOrder: 1,
+              feeBump: false,
+              envelopeXdr: envXdr,
+              resultXdr: makeTxResultXdr(badCode),
+              resultMetaXdr: xdr.TransactionMeta.fromXdr("AAAAAAAAAAA=", "base64"),
+              events: { transactionEventsXdr: [], contractEventsXdr: [] },
+            }),
+        }),
+      );
+
+      const obs = await client.getTransactionStatus(signed.txHash);
+      expect(obs.outcome).toBe("unknown");
+      expect(obs.ambiguous).toBe(true);
+      expect(obs.getStatus).toBe("SUCCESS");
+      expect(obs.resultCode).toBe(badCode);
+
+      const polled = await client.submitAndPollTransaction({
+        signedTransactionXdr: signed.transactionXdr,
+      });
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(polled.outcome).toBe("unknown");
+      expect(polled.ambiguous).toBe(true);
+      expect(polled.resubmissionProhibited).toBe(true);
+      expect(polled.getStatus).toBe("SUCCESS");
+      expect(polled.resultCode).toBe(badCode);
+    }
+
+    // 3. getTransaction SUCCESS missing resultXdr -> unknown.
+    const missingSuccessResultClient = createRpcClientWithAdapter(
+      "testnet",
+      makeBaseRpcAdapter("testnet", {
+        getTransaction: (hash) =>
+          Promise.resolve({
+            status: "SUCCESS" as never,
+            txHash: hash,
+            latestLedger: 303,
+            latestLedgerCloseTime: 1_700_000_215,
+            oldestLedger: 1,
+            oldestLedgerCloseTime: 1_699_990_000,
+            ledger: 303,
+            createdAt: 1_700_000_215,
+            applicationOrder: 1,
+            feeBump: false,
+            envelopeXdr: envXdr,
+          } as never),
+      }),
+    );
+    const missingSuccessObs = await missingSuccessResultClient.getTransactionStatus(signed.txHash);
+    expect(missingSuccessObs.outcome).toBe("unknown");
+    expect(missingSuccessObs.ambiguous).toBe(true);
+    expect(missingSuccessObs.getStatus).toBe("SUCCESS");
+
+    // 4. getTransaction FAILED with contradictory txSuccess result -> unknown (not failed).
+    const failedContradictSpy = vi.fn<NonNullable<RpcServerAdapter["sendTransaction"]>>(() =>
+      Promise.resolve({
+        status: "PENDING",
+        hash: signed.txHash,
+        latestLedger: 304,
+        latestLedgerCloseTime: 1_700_000_220,
+      }),
+    );
+    const failedContradictClient = createRpcClientWithAdapter(
+      "testnet",
+      makeBaseRpcAdapter("testnet", {
+        sendTransaction: failedContradictSpy,
+        getTransaction: (hash) =>
+          Promise.resolve({
+            status: "FAILED" as never,
+            txHash: hash,
+            latestLedger: 305,
+            latestLedgerCloseTime: 1_700_000_225,
+            oldestLedger: 1,
+            oldestLedgerCloseTime: 1_699_990_000,
+            ledger: 305,
+            createdAt: 1_700_000_225,
+            applicationOrder: 1,
+            feeBump: false,
+            envelopeXdr: envXdr,
+            resultXdr: makeTxResultXdr("txSuccess"),
+            resultMetaXdr: xdr.TransactionMeta.fromXdr("AAAAAAAAAAA=", "base64"),
+            events: { transactionEventsXdr: [], contractEventsXdr: [] },
+          }),
+      }),
+    );
+    const failedObs = await failedContradictClient.getTransactionStatus(signed.txHash);
+    expect(failedObs.outcome).toBe("unknown");
+    expect(failedObs.ambiguous).toBe(true);
+    expect(failedObs.getStatus).toBe("FAILED");
+    expect(failedObs.resultCode).toBe("txSuccess");
+
+    const failedPolled = await failedContradictClient.submitAndPollTransaction({
+      signedTransactionXdr: signed.transactionXdr,
+    });
+    expect(failedContradictSpy).toHaveBeenCalledTimes(1);
+    expect(failedPolled.outcome).toBe("unknown");
+    expect(failedPolled.ambiguous).toBe(true);
+    expect(failedPolled.resubmissionProhibited).toBe(true);
+    expect(failedPolled.getStatus).toBe("FAILED");
+    expect(failedPolled.resultCode).toBe("txSuccess");
+
+    // 5. Direct getTransactionStatus verifies matching valid SUCCESS (txSuccess) and FAILED (txBadSeq).
+    const validSuccessClient = createRpcClientWithAdapter(
+      "testnet",
+      makeBaseRpcAdapter("testnet", {
+        getTransaction: (hash) =>
+          Promise.resolve({
+            status: "SUCCESS" as never,
+            txHash: hash,
+            latestLedger: 306,
+            latestLedgerCloseTime: 1_700_000_230,
+            oldestLedger: 1,
+            oldestLedgerCloseTime: 1_699_990_000,
+            ledger: 306,
+            createdAt: 1_700_000_230,
+            applicationOrder: 1,
+            feeBump: false,
+            envelopeXdr: envXdr,
+            resultXdr: makeTxResultXdr("txSuccess"),
+            resultMetaXdr: xdr.TransactionMeta.fromXdr("AAAAAAAAAAA=", "base64"),
+            events: { transactionEventsXdr: [], contractEventsXdr: [] },
+          }),
+      }),
+    );
+    const validSuccessObs = await validSuccessClient.getTransactionStatus(signed.txHash);
+    expect(validSuccessObs.outcome).toBe("success");
+    expect(validSuccessObs.ambiguous).toBe(false);
+    expect(validSuccessObs.resultCode).toBe("txSuccess");
+
+    const validFailedClient = createRpcClientWithAdapter(
+      "testnet",
+      makeBaseRpcAdapter("testnet", {
+        getTransaction: (hash) =>
+          Promise.resolve({
+            status: "FAILED" as never,
+            txHash: hash,
+            latestLedger: 307,
+            latestLedgerCloseTime: 1_700_000_235,
+            oldestLedger: 1,
+            oldestLedgerCloseTime: 1_699_990_000,
+            ledger: 307,
+            createdAt: 1_700_000_235,
+            applicationOrder: 1,
+            feeBump: false,
+            envelopeXdr: envXdr,
+            resultXdr: makeTxResultXdr("txBadSeq"),
+            resultMetaXdr: xdr.TransactionMeta.fromXdr("AAAAAAAAAAA=", "base64"),
+            events: { transactionEventsXdr: [], contractEventsXdr: [] },
+          }),
+      }),
+    );
+    const validFailedObs = await validFailedClient.getTransactionStatus(signed.txHash);
+    expect(validFailedObs.outcome).toBe("failed");
+    expect(validFailedObs.ambiguous).toBe(false);
+    expect(validFailedObs.resultCode).toBe("txBadSeq");
+  });
 });
