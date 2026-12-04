@@ -179,11 +179,15 @@ export async function readCheckpointJsonFile(filePath: string): Promise<LedgerCh
     );
   }
 
-  if (closeTime !== undefined && typeof closeTime !== "string") {
+  if (
+    closeTime !== undefined &&
+    typeof closeTime !== "string" &&
+    typeof closeTime !== "number"
+  ) {
     throw new CliOperationError(
       CLI_EXIT_CODES.RPC_OR_IO_ERROR,
       "CHECKPOINT_INVALID_SCHEMA",
-      `Checkpoint file "${filePath}" field closeTime must be a string when present.`,
+      `Checkpoint file "${filePath}" field closeTime must be a string or number when present.`,
     );
   }
 
@@ -198,11 +202,15 @@ export async function readCheckpointJsonFile(filePath: string): Promise<LedgerCh
     );
   }
 
-  if (protocolVersion !== undefined && typeof protocolVersion !== "string") {
+  if (
+    protocolVersion !== undefined &&
+    typeof protocolVersion !== "string" &&
+    typeof protocolVersion !== "number"
+  ) {
     throw new CliOperationError(
       CLI_EXIT_CODES.RPC_OR_IO_ERROR,
       "CHECKPOINT_INVALID_SCHEMA",
-      `Checkpoint file "${filePath}" field protocolVersion must be a string.`,
+      `Checkpoint file "${filePath}" field protocolVersion must be a string or number.`,
     );
   }
 
@@ -211,9 +219,9 @@ export async function readCheckpointJsonFile(filePath: string): Promise<LedgerCh
     networkPassphrase: passphrase,
     ledgerSequence,
     ledgerId,
-    ...(closeTime !== undefined ? { closeTime } : {}),
+    ...(closeTime !== undefined ? { closeTime: String(closeTime) } : {}),
     ...(oldestLedger !== undefined ? { oldestLedger } : {}),
-    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+    ...(protocolVersion !== undefined ? { protocolVersion: String(protocolVersion) } : {}),
   };
 }
 

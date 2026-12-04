@@ -129,6 +129,49 @@ describe("packages/stellar StellarRpcClient", () => {
     await expect(mismatchedNode.getNetwork()).rejects.toThrow(NetworkMismatchError);
   });
 
+  it("normalizes numeric runtime protocolVersion and closeTime values from Stellar RPC into strings", async () => {
+    const client = createRpcClientWithAdapter(
+      "quickstart",
+      createFakeAdapter({
+        getNetwork: () =>
+          Promise.resolve({
+            passphrase: Networks.STANDALONE,
+            protocolVersion: 30 as unknown as string,
+          }),
+        getLatestLedger: () =>
+          Promise.resolve({
+            id: "hash-30",
+            sequence: 15,
+            protocolVersion: 30 as unknown as string,
+            closeTime: 1700000123 as unknown as string,
+            headerXdr: createDummyLedgerHeader(),
+            metadataXdr: xdr.LedgerCloseMeta.v0(
+              new xdr.LedgerCloseMetaV0({
+                ledgerHeader: new xdr.LedgerHeaderHistoryEntry({
+                  hash: Buffer.alloc(32),
+                  header: createDummyLedgerHeader(),
+                  ext: xdr.LedgerHeaderHistoryEntryExt.v0(),
+                }),
+                txSet: new xdr.TransactionSet({
+                  previousLedgerHash: Buffer.alloc(32),
+                  txs: [],
+                }),
+                txProcessing: [],
+                upgradesProcessing: [],
+                scpInfo: [],
+              }),
+            ),
+          }),
+      }),
+    );
+
+    const net = await client.getNetwork();
+    expect(net.protocolVersion).toBe("30");
+    const latest = await client.getLatestLedger();
+    expect(latest.protocolVersion).toBe("30");
+    expect(latest.closeTime).toBe("1700000123");
+  });
+
   it("loads account summary from base64 XDR via getLedgerEntries and returns null when absent", async () => {
     // Test-only ephemeral keypair (never funded or committed).
     const kp = Keypair.random();

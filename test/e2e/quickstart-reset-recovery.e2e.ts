@@ -1,0 +1,629 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { CLI_EXIT_CODES } from "@reseed/cli";
+import { detectNetworkReset, type LedgerCheckpoint } from "@reseed/core";
+import {
+  StellarRpcClient,
+  deriveAccountPublicKey,
+  getExpectedPassphrase,
+} from "@reseed/stellar";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  startDisposableQuickstart,
+  type DisposableQuickstartInstance,
+} from "./quickstart-harness.js";
+
+const execFileAsync = promisify(execFile);
+
+const ROOT = resolve(import.meta.dirname, "..", "..");
+const CLI_BIN_PATH = resolve(ROOT, "apps", "cli", "dist", "bin.js");
+const QUICKSTART_PASSPHRASE = getExpectedPassphrase("quickstart");
+
+// Test-only root seed and fake secret string strictly for disposable Quickstart E2E tests.
+const TEST_ONLY_E2E_ROOT_SEED = "reseed-test-only-e2e-quickstart-seed-do-not-use-in-prod";
+const TEST_ONLY_E2E_FAKE_SECRET = `S${"E".repeat(55)}`;
+
+const activeInstances = new Set<DisposableQuickstartInstance>();
+const tempDirs: string[] = [];
+
+interface CliExecResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+async function runCliSubprocess(
+  args: readonly string[],
+  envOverrides: Readonly<Record<string, string | undefined>> = {},
+): Promise<CliExecResult> {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_BIN_PATH, ...args], {
+      cwd: ROOT,
+      env: { ...process.env, ...envOverrides },
+      timeout: 60_000,
+    });
+    return { exitCode: 0, stdout, stderr };
+  } catch (err) {
+    const execErr = err as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    if (typeof execErr.code === "number") {
+      return {
+        exitCode: execErr.code,
+        stdout: typeof execErr.stdout === "string" ? execErr.stdout : "",
+        stderr: typeof execErr.stderr === "string" ? execErr.stderr : "",
+      };
+    }
+    throw err;
+  }
+}
+
+async function createTempWorkspace(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "reseed-e2e-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function launchTrackedQuickstart(label: string): Promise<DisposableQuickstartInstance> {
+  const instance = await startDisposableQuickstart(label);
+  activeInstances.add(instance);
+  return instance;
+}
+
+async function destroyTrackedQuickstart(instance: DisposableQuickstartInstance): Promise<void> {
+  await instance.stop();
+  activeInstances.delete(instance);
+}
+
+describe("Task 11 — Disposable Stellar Quickstart E2E Suite", () => {
+  let workDir = "";
+  let friendbotManifestPath = "";
+  let multiLayerManifestPath = "";
+  let paymentManifestPath = "";
+  let baselineCheckpointPath = "";
+  let recoveredCheckpointPath = "";
+
+  let qsOne: DisposableQuickstartInstance;
+  let preResetDeployerPk = "";
+  let preResetUserPk = "";
+  let baselineCheckpointRaw = "";
+  let preResetCheckpoint: LedgerCheckpoint;
+
+  beforeAll(async () => {
+    workDir = await createTempWorkspace();
+    friendbotManifestPath = join(workDir, "friendbot-manifest.json");
+    multiLayerManifestPath = join(workDir, "multi-layer-manifest.json");
+    paymentManifestPath = join(workDir, "payment-manifest.json");
+    baselineCheckpointPath = join(workDir, "baseline-checkpoint.json");
+    recoveredCheckpointPath = join(workDir, "recovered-checkpoint.json");
+
+    preResetDeployerPk = deriveAccountPublicKey({
+      rootSeed: TEST_ONLY_E2E_ROOT_SEED,
+      network: "quickstart",
+      alias: "deployer",
+    }).publicKey;
+    preResetUserPk = deriveAccountPublicKey({
+      rootSeed: TEST_ONLY_E2E_ROOT_SEED,
+      network: "quickstart",
+      alias: "faucet-user",
+    }).publicKey;
+
+    await writeFile(
+      friendbotManifestPath,
+      JSON.stringify(
+        {
+          version: 1,
+          network: "quickstart",
+          seed: { mode: "env", envVar: "RESEED_TEST_SEED", testOnly: true },
+          accounts: [
+            { alias: "deployer", source: "derived", funding: { method: "friendbot" } },
+            { alias: "faucet-user", source: "derived", funding: { method: "friendbot" } },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+
+    await writeFile(
+      multiLayerManifestPath,
+      JSON.stringify(
+        {
+          version: 1,
+          network: "quickstart",
+          seed: { mode: "env", envVar: "RESEED_TEST_SEED", testOnly: true },
+          accounts: [
+            { alias: "deployer", source: "derived", funding: { method: "friendbot" } },
+            {
+              alias: "issuer",
+              source: "derived",
+              funding: { method: "createAccount", from: "deployer", startingBalance: "25" },
+              options: { homeDomain: "reseed.local" },
+            },
+          ],
+          assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+          trustlines: [{ account: "deployer", asset: "usdc", limit: "1000" }],
+          sacs: [{ asset: "usdc", source: "deployer" }],
+        },
+        null,
+        2,
+      ),
+    );
+
+    await writeFile(
+      paymentManifestPath,
+      JSON.stringify(
+        {
+          version: 1,
+          network: "quickstart",
+          seed: { mode: "env", envVar: "RESEED_TEST_SEED", testOnly: true },
+          accounts: [
+            { alias: "deployer", source: "derived", funding: { method: "friendbot" } },
+            { alias: "faucet-user", source: "derived", funding: { method: "friendbot" } },
+          ],
+          payments: [
+            { from: "deployer", to: "faucet-user", asset: "native", amount: "5" },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+
+    qsOne = await launchTrackedQuickstart("primary");
+    await qsOne.waitForReady({ minLedgerSequence: 1 });
+  });
+
+  afterAll(async () => {
+    await Promise.all([...activeInstances].map((inst) => inst.stop()));
+    activeInstances.clear();
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir !== undefined) {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("Scenario 1: validates, plans, reconciles, funds via Friendbot, verifies via RPC, and enforces unsigned limits", async () => {
+    const env = { RESEED_TEST_SEED: TEST_ONLY_E2E_ROOT_SEED };
+
+    // 1. Validate offline
+    const validateRes = await runCliSubprocess(["validate", friendbotManifestPath, "--json"], env);
+    expect(validateRes.exitCode).toBe(CLI_EXIT_CODES.SUCCESS);
+    const validateJson = JSON.parse(validateRes.stdout) as { ok: boolean; network: string };
+    expect(validateJson.ok).toBe(true);
+    expect(validateJson.network).toBe("quickstart");
+
+    // 2. Plan offline
+    const planRes = await runCliSubprocess(["plan", friendbotManifestPath, "--json"], env);
+    expect(planRes.exitCode).toBe(CLI_EXIT_CODES.SUCCESS);
+    const planJson = JSON.parse(planRes.stdout) as { steps: { id: string }[] };
+    expect(planJson.steps.map((s) => s.id)).toEqual(["account:deployer", "account:faucet-user"]);
+
+    // 3. Initial verify detects missing accounts before seeding
+    const initialVerify = await runCliSubprocess(
+      ["verify", friendbotManifestPath, "--rpc-url", qsOne.rpcUrl, "--json"],
+      env,
+    );
+    expect(initialVerify.exitCode).toBe(CLI_EXIT_CODES.RECONCILIATION_MISMATCH);
+    const initialVerifyJson = JSON.parse(initialVerify.stdout) as {
+      summary: { present: number; missing: number };
+    };
+    expect(initialVerifyJson.summary.present).toBe(0);
+    expect(initialVerifyJson.summary.missing).toBe(2);
+
+    // 4. Dry-run seed produces plan without funding on ledger
+    const dryRunSeed = await runCliSubprocess(
+      [
+        "seed",
+        friendbotManifestPath,
+        "--dry-run",
+        "--rpc-url",
+        qsOne.rpcUrl,
+        "--friendbot-url",
+        qsOne.friendbotUrl,
+        "--json",
+      ],
+      env,
+    );
+    expect(dryRunSeed.exitCode).toBe(CLI_EXIT_CODES.SUCCESS);
+    const dryJson = JSON.parse(dryRunSeed.stdout) as {
+      mode: string;
+      signed: boolean;
+      submitted: boolean;
+      friendbotExecutions: unknown[];
+    };
+    expect(dryJson.mode).toBe("dry-run");
+    expect(dryJson.signed).toBe(false);
+    expect(dryJson.submitted).toBe(false);
+    expect(dryJson.friendbotExecutions).toEqual([]);
+
+    // 5. Live Friendbot seed funds both derived accounts (handling Quickstart 502/503 warmup automatically)
+    const liveSeed = await runCliSubprocess(
+      [
+        "seed",
+        friendbotManifestPath,
+        "--rpc-url",
+        qsOne.rpcUrl,
+        "--friendbot-url",
+        qsOne.friendbotUrl,
+        "--json",
+      ],
+      env,
+    );
+    expect(liveSeed.exitCode).toBe(CLI_EXIT_CODES.SUCCESS);
+    const liveSeedJson = JSON.parse(liveSeed.stdout) as {
+      ok: boolean;
+      summary: { present: number; missing: number };
+      friendbotExecutions: { alias: string; status: string }[];
+    };
+    expect(liveSeedJson.ok).toBe(true);
+    expect(liveSeedJson.summary.present).toBe(2);
+    expect(liveSeedJson.summary.missing).toBe(0);
+    expect(liveSeedJson.friendbotExecutions).toHaveLength(2);
+    expect(liveSeedJson.friendbotExecutions.every((f) => f.status === "funded_and_verified")).toBe(
+      true,
+    );
+
+    // 6. Confirm both accounts exist on ledger directly through StellarRpcClient
+    const rpc = new StellarRpcClient("quickstart", { rpcUrl: qsOne.rpcUrl });
+    const [deployerEntry, userEntry] = await Promise.all([
+      rpc.getAccountEntry(preResetDeployerPk),
+      rpc.getAccountEntry(preResetUserPk),
+    ]);
+    expect(deployerEntry?.accountId).toBe(preResetDeployerPk);
+    expect(userEntry?.accountId).toBe(preResetUserPk);
+
+    // 7. Extended multi-layer manifest generates unsigned XDR envelopes under --dry-run
+    // and exits cleanly with UNSUPPORTED_EXECUTION (7) in live mode without signing/submitting.
+    const dryMulti = await runCliSubprocess(
+      [
+        "seed",
+        multiLayerManifestPath,
+        "--dry-run",
+        "--rpc-url",
+        qsOne.rpcUrl,
+        "--friendbot-url",
+        qsOne.friendbotUrl,
+        "--json",
+      ],
+      env,
+    );
+    expect(dryMulti.exitCode).toBe(CLI_EXIT_CODES.SUCCESS);
+    const dryMultiJson = JSON.parse(dryMulti.stdout) as {
+      signed: boolean;
+      submitted: boolean;
+      unsignedTransactions: {
+        stepId: string;
+        actionKind: string;
+        status: string;
+        transactions: { signed: boolean; submitted: boolean; transactionXdr: string }[];
+      }[];
+    };
+    expect(dryMultiJson.signed).toBe(false);
+    expect(dryMultiJson.submitted).toBe(false);
+    const createStep = dryMultiJson.unsignedTransactions.find((u) => u.stepId === "account:issuer");
+    expect(createStep?.status).toBe("built");
+    expect(createStep?.transactions[0]?.signed).toBe(false);
+    expect(createStep?.transactions[0]?.submitted).toBe(false);
+
+    const liveMulti = await runCliSubprocess(
+      [
+        "seed",
+        multiLayerManifestPath,
+        "--rpc-url",
+        qsOne.rpcUrl,
+        "--friendbot-url",
+        qsOne.friendbotUrl,
+        "--json",
+      ],
+      env,
+    );
+    expect(liveMulti.exitCode).toBe(CLI_EXIT_CODES.UNSUPPORTED_EXECUTION);
+    const liveMultiJson = JSON.parse(liveMulti.stdout) as {
+      diagnostics: { code: string }[];
+    };
+    expect(
+      liveMultiJson.diagnostics.some((d) => d.code === "SIGNING_AND_SUBMISSION_UNSUPPORTED"),
+    ).toBe(true);
+  });
+
+  it("Scenario 2: repeated seeding is idempotent and does not re-fund or alter ledger accounts", async () => {
+    const env = { RESEED_TEST_SEED: TEST_ONLY_E2E_ROOT_SEED };
+    const rpc = new StellarRpcClient("quickstart", { rpcUrl: qsOne.rpcUrl });
+    const [beforeDeployer, beforeUser] = await Promise.all([
+      rpc.getAccountEntry(preResetDeployerPk),
+      rpc.getAccountEntry(preResetUserPk),
+    ]);
+    expect(beforeDeployer).not.toBeNull();
+    expect(beforeUser).not.toBeNull();
+
+    const repeatSeed = await runCliSubprocess(
+      [
+        "seed",
+        friendbotManifestPath,
+        "--rpc-url",
+        qsOne.rpcUrl,
+        "--friendbot-url",
+        qsOne.friendbotUrl,
+        "--json",
+      ],
+      env,
+    );
+    expect(repeatSeed.exitCode).toBe(CLI_EXIT_CODES.SUCCESS);
+    const repeatJson = JSON.parse(repeatSeed.stdout) as {
+      ok: boolean;
+      friendbotExecutions: unknown[];
+      summary: { present: number; missing: number; drifted: number; unknown: number };
+    };
+    expect(repeatJson.ok).toBe(true);
+    expect(repeatJson.friendbotExecutions).toEqual([]);
+    expect(repeatJson.summary).toMatchObject({
+      present: 2,
+      missing: 0,
+      drifted: 0,
+      unknown: 0,
+    });
+
+    const [afterDeployer, afterUser] = await Promise.all([
+      rpc.getAccountEntry(preResetDeployerPk),
+      rpc.getAccountEntry(preResetUserPk),
+    ]);
+    expect(afterDeployer).toEqual(beforeDeployer);
+    expect(afterUser).toEqual(beforeUser);
+  });
+
+  it("Scenarios 3 & 4: detects Quickstart reset without clobbering checkpoint and recovers deterministic identities", async () => {
+    const env = { RESEED_TEST_SEED: TEST_ONLY_E2E_ROOT_SEED };
+
+    // Ensure Container 1 advances safely past typical startup ledger (~12) so post-reset ledger
+    // is strictly below or equal to baseline rather than overtaking before readiness completes.
+    const rpcOne = new StellarRpcClient("quickstart", { rpcUrl: qsOne.rpcUrl });
+    const latestOne = await rpcOne.getLatestLedger();
+    await qsOne.waitForNextLedgers(Math.max(20, latestOne.sequence + 1), 120_000);
+
+    // Save baseline checkpoint on Container 1
+    const saveCp = await runCliSubprocess(
+      [
+        "verify",
+        friendbotManifestPath,
+        "--rpc-url",
+        qsOne.rpcUrl,
+        "--write-checkpoint",
+        baselineCheckpointPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(saveCp.exitCode).toBe(CLI_EXIT_CODES.SUCCESS);
+    baselineCheckpointRaw = await readFile(baselineCheckpointPath, "utf8");
+    preResetCheckpoint = JSON.parse(baselineCheckpointRaw) as LedgerCheckpoint;
+    expect(preResetCheckpoint.ledgerSequence).toBeGreaterThanOrEqual(20);
+
+    // Destroy Container 1 and start disposable Container 2 (full ledger wipe/reset)
+    await destroyTrackedQuickstart(qsOne);
+    const qsTwo = await launchTrackedQuickstart("reset");
+    qsOne = qsTwo;
+    await qsTwo.waitForReady({ minLedgerSequence: 1 });
+
+    // Scenario 3: Reset detected cleanly via verify + plan + seed, and baseline file is NOT overwritten
+    const resetVerify = await runCliSubprocess(
+      [
+        "verify",
+        friendbotManifestPath,
+        "--rpc-url",
+        qsTwo.rpcUrl,
+        "--checkpoint",
+        baselineCheckpointPath,
+        "--write-checkpoint",
+        baselineCheckpointPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(resetVerify.exitCode, `resetVerify stdout: ${resetVerify.stdout}`).toBe(
+      CLI_EXIT_CODES.RESET_DETECTED,
+    );
+    const resetVerifyJson = JSON.parse(resetVerify.stdout) as {
+      ok: boolean;
+      checkpointWrittenTo?: string;
+      resetDetection: { status: string; reasonCode: string };
+      summary: { present: number; missing: number };
+      diagnostics: { code: string }[];
+    };
+    expect(resetVerifyJson.ok).toBe(false);
+    expect(resetVerifyJson.checkpointWrittenTo).toBeUndefined();
+    expect(["suspected_reset", "conflicting_history_detected"]).toContain(
+      resetVerifyJson.resetDetection.status,
+    );
+    expect(resetVerifyJson.summary.missing).toBe(2);
+    expect(
+      resetVerifyJson.diagnostics.some((d) => d.code === "CHECKPOINT_WRITE_SKIPPED"),
+    ).toBe(true);
+    expect(await readFile(baselineCheckpointPath, "utf8")).toBe(baselineCheckpointRaw);
+
+    const resetSeedAbort = await runCliSubprocess(
+      [
+        "seed",
+        friendbotManifestPath,
+        "--rpc-url",
+        qsTwo.rpcUrl,
+        "--friendbot-url",
+        qsTwo.friendbotUrl,
+        "--checkpoint",
+        baselineCheckpointPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(resetSeedAbort.exitCode).toBe(CLI_EXIT_CODES.RESET_DETECTED);
+
+    // Scenario 4: Reconcile and recover against reset Container 2, confirming identical deterministic public keys
+    const preRecoveryVerify = await runCliSubprocess(
+      ["verify", friendbotManifestPath, "--rpc-url", qsTwo.rpcUrl, "--json"],
+      env,
+    );
+    expect(preRecoveryVerify.exitCode).toBe(CLI_EXIT_CODES.RECONCILIATION_MISMATCH);
+
+    const recoverySeed = await runCliSubprocess(
+      [
+        "seed",
+        friendbotManifestPath,
+        "--rpc-url",
+        qsTwo.rpcUrl,
+        "--friendbot-url",
+        qsTwo.friendbotUrl,
+        "--write-checkpoint",
+        recoveredCheckpointPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(recoverySeed.exitCode).toBe(CLI_EXIT_CODES.SUCCESS);
+
+    const postRecoveryVerify = await runCliSubprocess(
+      [
+        "verify",
+        friendbotManifestPath,
+        "--rpc-url",
+        qsTwo.rpcUrl,
+        "--checkpoint",
+        recoveredCheckpointPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(postRecoveryVerify.exitCode).toBe(CLI_EXIT_CODES.SUCCESS);
+    const postRecoveryJson = JSON.parse(postRecoveryVerify.stdout) as {
+      ok: boolean;
+      steps: { id: string; status: string; targetAddress?: string }[];
+      resetDetection: { status: string };
+    };
+    expect(postRecoveryJson.ok).toBe(true);
+    expect(postRecoveryJson.resetDetection.status).toBe("not_detected");
+    expect(postRecoveryJson.steps.find((s) => s.id === "account:deployer")?.targetAddress).toBe(
+      preResetDeployerPk,
+    );
+    expect(postRecoveryJson.steps.find((s) => s.id === "account:faucet-user")?.targetAddress).toBe(
+      preResetUserPk,
+    );
+  });
+
+  it("Scenario 5: handles RPC/Friendbot unavailability, invalid checkpoints, inconclusive resets, unknown payments, and redacts secrets", async () => {
+    const env = { RESEED_TEST_SEED: TEST_ONLY_E2E_ROOT_SEED };
+    const invalidCpPath = join(workDir, "invalid-checkpoint.json");
+    const skipPaymentCpPath = join(workDir, "skip-payment-cp.json");
+    const inlineSecretManifestPath = join(workDir, "inline-secret-manifest.json");
+    await writeFile(invalidCpPath, "{ invalid json");
+    await writeFile(
+      inlineSecretManifestPath,
+      JSON.stringify({
+        version: 1,
+        network: "quickstart",
+        seed: { mode: "inlineTestSeed", value: TEST_ONLY_E2E_FAKE_SECRET, testOnly: true },
+        accounts: [{ alias: "deployer", source: "derived", funding: { method: "friendbot" } }],
+      }),
+    );
+
+    // 1. Unreachable RPC endpoint -> RPC_OR_IO_ERROR (4) with sanitized output
+    const deadRpcUrl = "http://127.0.0.1:1/rpc";
+    const rpcDown = await runCliSubprocess(
+      ["verify", friendbotManifestPath, "--rpc-url", deadRpcUrl, "--json"],
+      env,
+    );
+    expect(rpcDown.exitCode).toBe(CLI_EXIT_CODES.RPC_OR_IO_ERROR);
+    expect(rpcDown.stdout).not.toContain(TEST_ONLY_E2E_ROOT_SEED);
+
+    // 2. Unreachable Friendbot endpoint (with fresh unfunded manifest account) -> RPC_OR_IO_ERROR (4)
+    const freshAccountManifest = join(workDir, "unfunded-fresh.json");
+    await writeFile(
+      freshAccountManifest,
+      JSON.stringify({
+        version: 1,
+        network: "quickstart",
+        seed: { mode: "env", envVar: "RESEED_TEST_SEED", testOnly: true },
+        accounts: [{ alias: "fresh-e2e-acct", source: "derived", funding: { method: "friendbot" } }],
+      }),
+    );
+    const fbDown = await runCliSubprocess(
+      [
+        "seed",
+        freshAccountManifest,
+        "--rpc-url",
+        qsOne.rpcUrl,
+        "--friendbot-url",
+        "http://127.0.0.1:1/friendbot",
+        "--json",
+      ],
+      env,
+    );
+    expect(fbDown.exitCode).toBe(CLI_EXIT_CODES.RPC_OR_IO_ERROR);
+
+    // 3. Invalid checkpoint file -> RPC_OR_IO_ERROR (4)
+    const badCp = await runCliSubprocess(
+      [
+        "verify",
+        friendbotManifestPath,
+        "--rpc-url",
+        qsOne.rpcUrl,
+        "--checkpoint",
+        invalidCpPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(badCp.exitCode).toBe(CLI_EXIT_CODES.RPC_OR_IO_ERROR);
+
+    // 4. Incomplete/unknown payment manifest refuses checkpoint overwrite -> RECONCILIATION_MISMATCH (5)
+    const payVerify = await runCliSubprocess(
+      [
+        "verify",
+        paymentManifestPath,
+        "--rpc-url",
+        qsOne.rpcUrl,
+        "--write-checkpoint",
+        skipPaymentCpPath,
+        "--json",
+      ],
+      env,
+    );
+    expect(payVerify.exitCode).toBe(CLI_EXIT_CODES.RECONCILIATION_MISMATCH);
+    expect(payVerify.stdout).toContain("CHECKPOINT_WRITE_SKIPPED");
+    await expect(readFile(skipPaymentCpPath, "utf8")).rejects.toThrow();
+
+    // 5. Reset detection returns inconclusive without baseline or on possible RPC lag
+    const lagInconclusive = detectNetworkReset({
+      previousCheckpoint: {
+        network: "quickstart",
+        networkPassphrase: QUICKSTART_PASSPHRASE,
+        ledgerSequence: 500,
+        ledgerId: "lag-base",
+        closeTime: "1800000000",
+      },
+      currentNetwork: {
+        network: "quickstart",
+        passphrase: QUICKSTART_PASSPHRASE,
+        protocolVersion: "23",
+      },
+      currentLatestLedger: {
+        id: "lag-older",
+        sequence: 495,
+        protocolVersion: "23",
+        closeTime: "1799999900",
+      },
+    });
+    expect(lagInconclusive.status).toBe("inconclusive");
+    expect(lagInconclusive.reasonCode).toBe("SEQUENCE_REGRESSION_POSSIBLE_LAG");
+
+    // 6. Secret redaction in both human and JSON output
+    const humanRedact = await runCliSubprocess(["validate", inlineSecretManifestPath]);
+    expect(humanRedact.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_ERROR);
+    expect(humanRedact.stderr).not.toContain(TEST_ONLY_E2E_FAKE_SECRET);
+
+    const jsonRedact = await runCliSubprocess(["validate", inlineSecretManifestPath, "--json"]);
+    expect(jsonRedact.exitCode).toBe(CLI_EXIT_CODES.VALIDATION_ERROR);
+    expect(jsonRedact.stdout).not.toContain(TEST_ONLY_E2E_FAKE_SECRET);
+  });
+});

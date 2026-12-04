@@ -1,0 +1,43 @@
+name: E2E Quickstart
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-quickstart-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  RESEED_E2E_QUICKSTART_IMAGE: docker.io/stellar/quickstart@sha256:d44068b0032099bb3722c95f5ded46b715393a1a977edc56512aea79b44e3f8b
+
+jobs:
+  e2e-quickstart:
+    name: Disposable Quickstart E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+      - run: npm ci
+      - run: npm run build
+      - name: Pull pinned Stellar Quickstart image
+        run: docker pull "$RESEED_E2E_QUICKSTART_IMAGE"
+      - name: Run disposable Quickstart E2E suite
+        timeout-minutes: 10
+        run: npm run test:e2e
+      - name: Clean up any lingering disposable Quickstart containers
+        if: always()
+        run: |
+          CONTAINERS="$(docker ps -a --filter 'name=reseed-qs-' -q)"
+          if [ -n "$CONTAINERS" ]; then
+            docker rm -f $CONTAINERS
+          fi

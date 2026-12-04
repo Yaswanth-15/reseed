@@ -161,7 +161,7 @@ export class StellarRpcClient {
     return {
       network: this.config.name,
       passphrase: res.passphrase,
-      protocolVersion: res.protocolVersion,
+      protocolVersion: coerceRpcString(res.protocolVersion),
       ...(res.friendbotUrl !== undefined && res.friendbotUrl !== ""
         ? { friendbotUrl: redactUrl(res.friendbotUrl) }
         : {}),
@@ -179,8 +179,8 @@ export class StellarRpcClient {
       return {
         id: res.id,
         sequence: res.sequence,
-        protocolVersion: res.protocolVersion,
-        closeTime: res.closeTime,
+        protocolVersion: coerceRpcString(res.protocolVersion),
+        closeTime: coerceRpcString(res.closeTime),
       };
     } catch (error) {
       throw wrapRpcError("getLatestLedger", error);
@@ -372,6 +372,10 @@ export function createRpcClientWithAdapter(
     [INTERNAL_ADAPTER_SYMBOL]: adapter,
   };
   return new StellarRpcClient(network, internalOptions);
+}
+
+function coerceRpcString(value: unknown): string {
+  return typeof value === "string" ? value : String(value);
 }
 
 function wrapRpcError(operation: string, error: unknown): StellarBoundaryError {
