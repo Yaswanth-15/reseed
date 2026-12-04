@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "reseed": "./dist/bin.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -10,6 +13,7 @@
     }
   },
   "dependencies": {
-    "@reseed/core": "0.1.0"
+    "@reseed/core": "0.1.0",
+    "@reseed/stellar": "0.1.0"
   }
 }

@@ -1,0 +1,246 @@
+import { readFile, writeFile } from "node:fs/promises";
+import type { LedgerCheckpoint } from "@reseed/core";
+import {
+  MainnetRefusedError,
+  assertNetworkPassphraseMatches,
+  assertNotMainnetPassphrase,
+  assertSupportedNetworkName,
+  sanitizeErrorMessage,
+} from "@reseed/stellar";
+import { CLI_EXIT_CODES, type CliExitCode } from "./exit-codes.js";
+
+/**
+ * Typed CLI boundary error carrying a documented exit code and sanitized message.
+ */
+export class CliOperationError extends Error {
+  readonly exitCode: CliExitCode;
+  readonly errorCode: string;
+
+  constructor(exitCode: CliExitCode, errorCode: string, message: string) {
+    super(sanitizeErrorMessage(message));
+    this.name = new.target.name;
+    this.exitCode = exitCode;
+    this.errorCode = errorCode;
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Redacts sensitive seed strings from text using `@reseed/stellar` sanitizer plus
+ * explicit replacement for any in-memory root seed supplied during the current run.
+ */
+export function sanitizeCliText(text: string, rootSeed?: string): string {
+  let cleaned = sanitizeErrorMessage(text);
+  if (rootSeed !== undefined && rootSeed.length > 0) {
+    cleaned = cleaned.split(rootSeed).join("[REDACTED_SEED]");
+  }
+  return cleaned;
+}
+
+/**
+ * Recursively sanitizes all strings inside JSON-serializable CLI output DTOs
+ * so raw seeds, `S...` keys, Bearer tokens, or URL credentials can never leak.
+ */
+export function sanitizeCliOutput(value: unknown, rootSeed?: string): unknown {
+  if (typeof value === "string") {
+    return sanitizeCliText(value, rootSeed);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeCliOutput(item, rootSeed));
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        out[key] = sanitizeCliOutput(v, rootSeed);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+export async function readManifestJsonFile(filePath: string): Promise<unknown> {
+  let rawText: string;
+  try {
+    rawText = await readFile(filePath, "utf8");
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "Unable to read manifest file.";
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "MANIFEST_READ_FAILED",
+      `Failed to read manifest file "${filePath}": ${detail}`,
+    );
+  }
+
+  try {
+    return JSON.parse(rawText) as unknown;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "Invalid JSON syntax.";
+    throw new CliOperationError(
+      CLI_EXIT_CODES.VALIDATION_ERROR,
+      "MANIFEST_INVALID_JSON",
+      `Failed to parse manifest JSON in "${filePath}": ${detail}`,
+    );
+  }
+}
+
+export async function readCheckpointJsonFile(filePath: string): Promise<LedgerCheckpoint> {
+  let rawText: string;
+  try {
+    rawText = await readFile(filePath, "utf8");
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "Unable to read checkpoint file.";
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_READ_FAILED",
+      `Failed to read checkpoint file "${filePath}": ${detail}`,
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText) as unknown;
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "Invalid JSON syntax.";
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_INVALID_JSON",
+      `Failed to parse checkpoint JSON in "${filePath}": ${detail}`,
+    );
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_INVALID_SCHEMA",
+      `Checkpoint file "${filePath}" must contain a JSON object.`,
+    );
+  }
+
+  const network = parsed["network"];
+  const passphrase = parsed["networkPassphrase"];
+  const ledgerSequence = parsed["ledgerSequence"];
+  const ledgerId = parsed["ledgerId"];
+  const closeTime = parsed["closeTime"];
+  const oldestLedger = parsed["oldestLedger"];
+  const protocolVersion = parsed["protocolVersion"];
+
+  if (typeof network !== "string" || typeof passphrase !== "string") {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_INVALID_SCHEMA",
+      `Checkpoint file "${filePath}" must declare string network and networkPassphrase.`,
+    );
+  }
+
+  try {
+    assertSupportedNetworkName(network);
+    assertNotMainnetPassphrase(passphrase);
+    assertNetworkPassphraseMatches(network, passphrase);
+  } catch (err) {
+    if (err instanceof MainnetRefusedError) {
+      throw new CliOperationError(
+        CLI_EXIT_CODES.VALIDATION_ERROR,
+        "MAINNET_REFUSED",
+        err.message,
+      );
+    }
+    const detail = err instanceof Error ? err.message : "Unsupported network in checkpoint.";
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_INVALID_NETWORK",
+      detail,
+    );
+  }
+
+  if (
+    typeof ledgerSequence !== "number" ||
+    !Number.isInteger(ledgerSequence) ||
+    ledgerSequence < 0
+  ) {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_INVALID_SCHEMA",
+      `Checkpoint file "${filePath}" must contain a non-negative integer ledgerSequence.`,
+    );
+  }
+
+  if (typeof ledgerId !== "string" || ledgerId.length === 0) {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_INVALID_SCHEMA",
+      `Checkpoint file "${filePath}" must contain a non-empty string ledgerId.`,
+    );
+  }
+
+  if (closeTime !== undefined && typeof closeTime !== "string") {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_INVALID_SCHEMA",
+      `Checkpoint file "${filePath}" field closeTime must be a string when present.`,
+    );
+  }
+
+  if (
+    oldestLedger !== undefined &&
+    (typeof oldestLedger !== "number" || !Number.isInteger(oldestLedger) || oldestLedger < 0)
+  ) {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_INVALID_SCHEMA",
+      `Checkpoint file "${filePath}" field oldestLedger must be a non-negative integer.`,
+    );
+  }
+
+  if (protocolVersion !== undefined && typeof protocolVersion !== "string") {
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_INVALID_SCHEMA",
+      `Checkpoint file "${filePath}" field protocolVersion must be a string.`,
+    );
+  }
+
+  return {
+    network,
+    networkPassphrase: passphrase,
+    ledgerSequence,
+    ledgerId,
+    ...(closeTime !== undefined ? { closeTime } : {}),
+    ...(oldestLedger !== undefined ? { oldestLedger } : {}),
+    ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+  };
+}
+
+export async function writeCheckpointJsonFile(
+  filePath: string,
+  checkpoint: LedgerCheckpoint,
+): Promise<void> {
+  assertSupportedNetworkName(checkpoint.network);
+  assertNotMainnetPassphrase(checkpoint.networkPassphrase);
+  const safePayload: LedgerCheckpoint = {
+    network: checkpoint.network,
+    networkPassphrase: checkpoint.networkPassphrase,
+    ledgerSequence: checkpoint.ledgerSequence,
+    ledgerId: checkpoint.ledgerId,
+    ...(checkpoint.closeTime !== undefined ? { closeTime: checkpoint.closeTime } : {}),
+    ...(checkpoint.oldestLedger !== undefined ? { oldestLedger: checkpoint.oldestLedger } : {}),
+    ...(checkpoint.protocolVersion !== undefined
+      ? { protocolVersion: checkpoint.protocolVersion }
+      : {}),
+  };
+
+  try {
+    await writeFile(filePath, `${JSON.stringify(safePayload, null, 2)}\n`, "utf8");
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "Unable to write checkpoint file.";
+    throw new CliOperationError(
+      CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+      "CHECKPOINT_WRITE_FAILED",
+      `Failed to write checkpoint file "${filePath}": ${detail}`,
+    );
+  }
+}

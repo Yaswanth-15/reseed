@@ -1,0 +1,368 @@
+import type {
+  ExecutionPlan,
+  ManifestDiagnostic,
+  PlanDiagnostic,
+  ReconciliationReport,
+  ResetDetectionResult,
+} from "@reseed/core";
+import {
+  STELLAR_ACCOUNT_FLAGS,
+  buildChangeTrustTransaction,
+  buildCreateAccountTransaction,
+  buildDeploySacTransaction,
+  buildSetOptionsTransaction,
+  deriveAccountPublicKey,
+  type BuildSetOptionsTxInput,
+  type ClassicAssetRef,
+  type IssuedAssetRef,
+  type RpcSourceAccountProvider,
+  type SetOptionsSignerInput,
+  type UnsignedTransactionResult,
+} from "@reseed/stellar";
+
+export interface BuiltUnsignedStepOutput {
+  readonly stepId: string;
+  readonly path: string;
+  readonly actionKind: "create" | "update" | "establishTrustline" | "deploySac";
+  readonly status: "built" | "deferred";
+  readonly reason?: string;
+  readonly transactions: readonly UnsignedTransactionResult[];
+}
+
+/**
+ * Resolves an `env`-mode root seed from caller-supplied environment variables
+ * or returns `inlineTestSeed` in memory, without ever mutating or exposing it.
+ */
+export function resolveRootSeedFromEnv(
+  manifest: ExecutionPlan["manifest"],
+  env: Readonly<Record<string, string | undefined>>,
+): {
+  readonly rootSeed?: string;
+  readonly missingEnvVar?: string;
+} {
+  if (manifest.seed === undefined) {
+    return {};
+  }
+  if (manifest.seed.mode === "inlineTestSeed") {
+    return { rootSeed: manifest.seed.value };
+  }
+  const envVal = env[manifest.seed.envVar];
+  if (envVal === undefined || envVal.trim().length === 0) {
+    return { missingEnvVar: manifest.seed.envVar };
+  }
+  return { rootSeed: envVal };
+}
+
+/**
+ * Builds deterministic `G...` address map for external and derived manifest accounts.
+ */
+export function deriveKnownAddressMap(
+  manifest: ExecutionPlan["manifest"],
+  rootSeed?: string,
+): Map<string, string> {
+  const map = new Map<string, string>();
+  const effectiveSeed =
+    manifest.seed?.mode === "inlineTestSeed" ? manifest.seed.value : rootSeed;
+
+  for (const account of manifest.accounts) {
+    if (account.source === "external") {
+      map.set(account.alias, account.publicKey);
+    } else if (effectiveSeed !== undefined) {
+      const derived = deriveAccountPublicKey({
+        rootSeed: effectiveSeed,
+        network: manifest.network,
+        alias: account.alias,
+      });
+      map.set(account.alias, derived.publicKey);
+    }
+  }
+  return map;
+}
+
+function mapFlagListToMask(flags: readonly (keyof typeof STELLAR_ACCOUNT_FLAGS)[]): number {
+  let mask = 0;
+  for (const flag of flags) {
+    mask |= STELLAR_ACCOUNT_FLAGS[flag];
+  }
+  return mask;
+}
+
+function toSetOptionsSignerInput(
+  signer: NonNullable<
+    Extract<ExecutionPlan["steps"][number], { kind: "accountOptions" }>["options"]["signers"]
+  >[number],
+  addresses: ReadonlyMap<string, string>,
+): SetOptionsSignerInput | undefined {
+  switch (signer.type) {
+    case "account": {
+      const pk = addresses.get(signer.alias);
+      return pk !== undefined
+        ? { type: "ed25519PublicKey", publicKey: pk, weight: signer.weight }
+        : undefined;
+    }
+    case "ed25519PublicKey":
+      return {
+        type: "ed25519PublicKey",
+        publicKey: signer.publicKey,
+        weight: signer.weight,
+      };
+    case "sha256Hash":
+      return { type: "sha256Hash", hashHex: signer.hashHex, weight: signer.weight };
+    case "preAuthTx":
+      return { type: "preAuthTx", hashHex: signer.hashHex, weight: signer.weight };
+    case "signedPayload":
+      return {
+        type: "signedPayload",
+        payloadStrKey: signer.payloadStrKey,
+        weight: signer.weight,
+      };
+  }
+}
+
+/**
+ * Attempts to construct unsigned Phase 1 transactions via `@reseed/stellar`
+ * for pending non-Friendbot actions in the reconciliation report. Never signs
+ * or submits transactions (`signed: false`, `submitted: false`).
+ */
+export async function buildPendingUnsignedTransactions(
+  plan: ExecutionPlan,
+  report: ReconciliationReport,
+  rpcProvider: RpcSourceAccountProvider,
+  addresses: ReadonlyMap<string, string>,
+): Promise<readonly BuiltUnsignedStepOutput[]> {
+  const results: BuiltUnsignedStepOutput[] = [];
+
+  for (const reconciled of report.steps) {
+    const { step, action } = reconciled;
+    if (
+      action.kind !== "create" &&
+      action.kind !== "update" &&
+      action.kind !== "establishTrustline" &&
+      action.kind !== "deploySac"
+    ) {
+      continue;
+    }
+
+    try {
+      if (step.kind === "account" && step.account.funding?.method === "createAccount") {
+        const sourceId = addresses.get(step.account.funding.from);
+        const destId = addresses.get(step.account.alias);
+        if (sourceId === undefined || destId === undefined) {
+          results.push({
+            stepId: step.id,
+            path: step.path,
+            actionKind: "create",
+            status: "deferred",
+            reason: "Funder or destination account address unavailable.",
+            transactions: [],
+          });
+          continue;
+        }
+        const tx = await buildCreateAccountTransaction({
+          network: plan.network,
+          sourceAccount: { kind: "rpc", accountId: sourceId, rpcClient: rpcProvider },
+          destination: destId,
+          startingBalance: step.account.funding.startingBalance,
+        });
+        results.push({
+          stepId: step.id,
+          path: step.path,
+          actionKind: "create",
+          status: "built",
+          transactions: [tx],
+        });
+        continue;
+      }
+
+      if (step.kind === "accountOptions") {
+        const accountId = addresses.get(step.accountAlias);
+        if (accountId === undefined) {
+          results.push({
+            stepId: step.id,
+            path: step.path,
+            actionKind: "update",
+            status: "deferred",
+            reason: "Account address unavailable.",
+            transactions: [],
+          });
+          continue;
+        }
+        const opts = step.options;
+        const inflationDest =
+          opts.inflationDest !== undefined ? addresses.get(opts.inflationDest) : undefined;
+        if (opts.inflationDest !== undefined && inflationDest === undefined) {
+          results.push({
+            stepId: step.id,
+            path: step.path,
+            actionKind: "update",
+            status: "deferred",
+            reason: `Inflation destination account "${opts.inflationDest}" address unavailable.`,
+            transactions: [],
+          });
+          continue;
+        }
+        const setFlags =
+          opts.setFlags !== undefined && opts.setFlags.length > 0
+            ? mapFlagListToMask(opts.setFlags)
+            : undefined;
+        const clearFlags =
+          opts.clearFlags !== undefined && opts.clearFlags.length > 0
+            ? mapFlagListToMask(opts.clearFlags)
+            : undefined;
+
+        const signers = opts.signers ?? [];
+        const baseInput: BuildSetOptionsTxInput = {
+          network: plan.network,
+          sourceAccount: { kind: "rpc", accountId, rpcClient: rpcProvider },
+          ...(inflationDest !== undefined ? { inflationDest } : {}),
+          ...(setFlags !== undefined ? { setFlags } : {}),
+          ...(clearFlags !== undefined ? { clearFlags } : {}),
+          ...(opts.thresholds?.masterWeight !== undefined
+            ? { masterWeight: opts.thresholds.masterWeight }
+            : {}),
+          ...(opts.thresholds?.low !== undefined ? { lowThreshold: opts.thresholds.low } : {}),
+          ...(opts.thresholds?.medium !== undefined
+            ? { medThreshold: opts.thresholds.medium }
+            : {}),
+          ...(opts.thresholds?.high !== undefined ? { highThreshold: opts.thresholds.high } : {}),
+          ...(opts.homeDomain !== undefined ? { homeDomain: opts.homeDomain } : {}),
+        };
+
+        const builtTxs: UnsignedTransactionResult[] = [];
+        if (signers.length === 0) {
+          builtTxs.push(await buildSetOptionsTransaction(baseInput));
+        } else {
+          for (const [idx, signer] of signers.entries()) {
+            const mapped = toSetOptionsSignerInput(signer, addresses);
+            if (mapped === undefined) {
+              throw new Error(`Unable to resolve signer address for "${step.accountAlias}".`);
+            }
+            const txInput: BuildSetOptionsTxInput =
+              idx === 0
+                ? { ...baseInput, signer: mapped }
+                : {
+                    network: plan.network,
+                    sourceAccount: { kind: "rpc", accountId, rpcClient: rpcProvider },
+                    signer: mapped,
+                  };
+            builtTxs.push(await buildSetOptionsTransaction(txInput));
+          }
+        }
+        results.push({
+          stepId: step.id,
+          path: step.path,
+          actionKind: "update",
+          status: "built",
+          transactions: builtTxs,
+        });
+        continue;
+      }
+
+      if (step.kind === "trustline") {
+        const holderId = addresses.get(step.trustline.account);
+        const issuerId = addresses.get(step.trustline.resolvedAsset.issuer);
+        if (holderId === undefined || issuerId === undefined) {
+          results.push({
+            stepId: step.id,
+            path: step.path,
+            actionKind: "establishTrustline",
+            status: "deferred",
+            reason: "Holder or issuer address unavailable.",
+            transactions: [],
+          });
+          continue;
+        }
+        const assetRef: IssuedAssetRef = {
+          type: "issued",
+          code: step.trustline.resolvedAsset.code,
+          issuer: issuerId,
+        };
+        const tx = await buildChangeTrustTransaction({
+          network: plan.network,
+          sourceAccount: { kind: "rpc", accountId: holderId, rpcClient: rpcProvider },
+          asset: assetRef,
+          ...(step.trustline.limit !== undefined ? { limit: step.trustline.limit } : {}),
+        });
+        results.push({
+          stepId: step.id,
+          path: step.path,
+          actionKind: "establishTrustline",
+          status: "built",
+          transactions: [tx],
+        });
+        continue;
+      }
+
+      if (step.kind === "sac") {
+        const sourceAlias = step.sac.source ?? plan.manifest.accounts[0]?.alias;
+        const sourceId = sourceAlias !== undefined ? addresses.get(sourceAlias) : undefined;
+        let assetRef: ClassicAssetRef | undefined;
+        if (step.sac.resolvedAsset.kind === "native") {
+          assetRef = { type: "native" };
+        } else {
+          const issuerId = addresses.get(step.sac.resolvedAsset.asset.issuer);
+          if (issuerId !== undefined) {
+            assetRef = {
+              type: "issued",
+              code: step.sac.resolvedAsset.asset.code,
+              issuer: issuerId,
+            };
+          }
+        }
+        if (sourceId === undefined || assetRef === undefined) {
+          results.push({
+            stepId: step.id,
+            path: step.path,
+            actionKind: "deploySac",
+            status: "deferred",
+            reason: "SAC deployer source account or asset issuer address unavailable.",
+            transactions: [],
+          });
+          continue;
+        }
+        const tx = await buildDeploySacTransaction({
+          network: plan.network,
+          sourceAccount: { kind: "rpc", accountId: sourceId, rpcClient: rpcProvider },
+          asset: assetRef,
+        });
+        results.push({
+          stepId: step.id,
+          path: step.path,
+          actionKind: "deploySac",
+          status: "built",
+          transactions: [tx],
+        });
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "Unable to build unsigned transaction.";
+      results.push({
+        stepId: step.id,
+        path: step.path,
+        actionKind: action.kind,
+        status: "deferred",
+        reason: detail,
+        transactions: [],
+      });
+    }
+  }
+
+  return results;
+}
+
+export function formatManifestDiagnosticsHuman(
+  diagnostics: readonly (ManifestDiagnostic | PlanDiagnostic)[],
+): string[] {
+  return diagnostics.map(
+    (d) => `- [${d.phase}:${d.code}] ${d.path || "<root>"}: ${d.message}`,
+  );
+}
+
+export function formatResetSectionHuman(reset: ResetDetectionResult): string[] {
+  const lines = [
+    `Reset check: ${reset.status} (${reset.reasonCode}) — ${reset.summary}`,
+  ];
+  for (const diag of reset.diagnostics) {
+    lines.push(`  [${diag.severity}:${diag.code}] ${diag.message}`);
+  }
+  return lines;
+}
