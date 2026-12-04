@@ -47,7 +47,18 @@ Sole `@stellar/stellar-sdk` encapsulation package for **Reseed** (pinned to `@st
 - **SAC deployment builder:** `buildDeploySacTransaction` wraps `Operation.createStellarAssetContract` for native XLM and issued assets, deriving `expectedSacId` via `deriveSacId` and returning `SacDeploymentTransactionResult`.
 - **Unsigned-only lifecycle:** All builders output plain, SDK-free `UnsignedTransactionResult` or `MultiOperationTransactionResult` (`signed: false`, `submitted: false`) with base64 `TransactionEnvelope` XDR (`tx.toXdr()`), explicit transaction `sourceAccount` vs optional `operationSource`, exact decimal-string precision via `BigInt` stroop validation (`parseStellarAmountString`, max 7 decimals, never floating-point), `feeStroops` (`100..4294967295` per op, default `"100"`), and `timeoutSeconds` (`0` = infinite, default `300`).
 - **Source account & sequence loading:** Accepts either an explicit `{ kind: "snapshot", accountId, sequence }` (`accountSequenceBefore`, incremented by `1` for `transactionSequence`) or `{ kind: "rpc", accountId, rpcClient }` loading via `StellarRpcClient.getAccountSummary` (RPC `getLedgerEntries`, never Horizon). Missing accounts throw `SourceAccountNotFoundError` and RPC errors propagate untouched.
-- **Explicit exclusions:** Does not sign transactions, submit (`sendTransaction`), simulate (`simulateTransaction`), poll transactions, deploy custom WASM, or invoke arbitrary contracts.
+- **Explicit exclusions:** Does not simulate (`simulateTransaction`), deploy custom WASM, invoke arbitrary contracts, or perform CLI `apply`/`export`.
+
+### In-Memory Signing & Bounded RPC Submission (P2-2)
+
+- **In-memory signing (`signTransactionInMemory`):** Decodes base64 classic `TransactionEnvelope` XDR, derives ephemeral Ed25519 keys strictly inside `@reseed/stellar` via `reseed-kdf-v1`, wipes intermediate `ikm` and `derivedBytes` buffers with `.fill(0)` in `finally` blocks (best-effort only under JavaScript/V8 string and GC semantics; never claims process-wide heap erasure), and returns a plain `SignedTransactionResult` (`signed: true`, `submitted: false`, `authorizationVerified: false`, exact `signerPublicKeys`). Never exposes `Keypair`, `S...` seeds, raw private bytes, or `rootSeed`.
+- **External signers (ADR-0006 D2):** `"external"` signer inputs abort before signing with typed `ExternalSignerUnsupportedError`.
+- **RPC submission & bounded polling (`StellarRpcClient`):**
+  - `sendSignedTransaction` calls Stellar RPC `sendTransaction` at most **once** (`MAX_SEND_TRANSACTION_RETRIES = 0` permanently).
+  - `getTransactionStatus` queries `getTransaction` via base64 XDR responses (never RPC JSON views).
+  - `submitAndPollTransaction` sends once and polls `getTransaction` strictly on `PENDING` or `DUPLICATE` within bounded `pollIntervalMs`, `maxPollAttempts`, and `timeoutMs`.
+  - Outcomes distinguish `"success"`, `"failed"` (only when reliable `TransactionResult` evidence is present), `"pending"` (`PENDING`/`DUPLICATE` or bounded `NOT_FOUND` exhaustion — never treated as proof the transaction was never submitted), and `"unknown"` (`TRY_AGAIN_LATER`, incomplete `ERROR`/`FAILED`, hash mismatches, or RPC/transport errors). Blind resubmission is prohibited (`resubmissionProhibited: true`).
+- **Payment opt-in at every boundary (ADR-0007 D3):** Both `signTransactionInMemory` and submission (`sendSignedTransaction` / `submitAndPollTransaction`) decode envelope XDR independently and throw `PaymentOptInRequiredError` if any `payment` operation lacks explicit `allowPayments: true`.
 
 ## Detailed Documentation
 

@@ -169,21 +169,15 @@ function deriveAlias32Bytes(
 }
 
 /**
- * Internal `packages/stellar`-only Ed25519 keypair derivation (`reseed-kdf-v1`).
- * Never re-exported across the `@reseed/stellar` barrel so raw seeds and
- * `Keypair` instances remain strictly in-memory inside `@reseed/stellar`.
+ * Internal `packages/stellar`-only helper that derives an ephemeral Ed25519
+ * `Keypair` under `reseed-kdf-v1`, passes it to `fn` strictly in memory, and
+ * clears `derivedBytes` with `.fill(0)` in `finally` (best-effort under V8).
+ * Never re-exported across `@reseed/stellar`.
  */
-export function deriveEd25519KeypairInternal(input: DeriveForAliasInput): Keypair {
-  const { derivedBytes } = deriveAlias32Bytes(input, KDF_ACCOUNT_SALT, "account");
-  return Keypair.fromRawEd25519Seed(derivedBytes);
-}
-
-/**
- * Deterministically derives a test-only Stellar account public key (`G...`)
- * under `reseed-kdf-v1`, wiping all intermediate key material from memory
- * before returning a public-only DTO.
- */
-export function deriveAccountPublicKey(input: DeriveForAliasInput): DerivedAccountIdentity {
+export function withDerivedEd25519KeypairInternal<T>(
+  input: DeriveForAliasInput,
+  fn: (keypair: Keypair, identity: DerivedAccountIdentity) => T,
+): T {
   const { network, alias, derivedBytes } = deriveAlias32Bytes(
     input,
     KDF_ACCOUNT_SALT,
@@ -191,15 +185,33 @@ export function deriveAccountPublicKey(input: DeriveForAliasInput): DerivedAccou
   );
   try {
     const keypair = Keypair.fromRawEd25519Seed(derivedBytes);
-    return {
+    return fn(keypair, {
       kdfVersion: RESEED_KDF_VERSION,
       network,
       alias,
       publicKey: keypair.publicKey(),
-    };
+    });
   } finally {
     derivedBytes.fill(0);
   }
+}
+
+/**
+ * Internal `packages/stellar`-only Ed25519 keypair derivation (`reseed-kdf-v1`).
+ * Never re-exported across the `@reseed/stellar` barrel so raw seeds and
+ * `Keypair` instances remain strictly in-memory inside `@reseed/stellar`.
+ */
+export function deriveEd25519KeypairInternal(input: DeriveForAliasInput): Keypair {
+  return withDerivedEd25519KeypairInternal(input, (keypair) => keypair);
+}
+
+/**
+ * Deterministically derives a test-only Stellar account public key (`G...`)
+ * under `reseed-kdf-v1`, wiping intermediate byte buffers from memory (best-effort)
+ * before returning a public-only DTO.
+ */
+export function deriveAccountPublicKey(input: DeriveForAliasInput): DerivedAccountIdentity {
+  return withDerivedEd25519KeypairInternal(input, (_keypair, identity) => identity);
 }
 
 /**

@@ -142,7 +142,7 @@ function assertValidContractId(contractId: string): void {
   }
 }
 
-function assertCanonicalBase64(rawBase64: string, label: string): string {
+export function assertCanonicalBase64(rawBase64: string, label: string): string {
   if (
     typeof rawBase64 !== "string" ||
     rawBase64.length === 0 ||

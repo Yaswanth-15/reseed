@@ -1,13 +1,28 @@
-import { rpc, xdr } from "@stellar/stellar-sdk";
-import { RpcRequestError, StellarBoundaryError } from "./errors.js";
+import { rpc, xdr, type Transaction } from "@stellar/stellar-sdk";
+import { RpcRequestError, StellarBoundaryError, sanitizeErrorMessage } from "./errors.js";
 import {
   assertNetworkPassphraseMatches,
+  assertNotMainnetPassphrase,
   redactUrl,
   resolveNetworkConfig,
   type NetworkConfig,
   type SupportedNetwork,
 } from "./networks.js";
 import {
+  decodeClassicTransactionEnvelopeInternal,
+  extractEnvelopeBase64Internal,
+  extractTransactionResultEvidenceInternal,
+  normalizeAndValidateTxHashInternal,
+  validatePollOptionsInternal,
+  type RpcGetTransactionStatus,
+  type RpcSendTransactionStatus,
+  type SubmitAndPollTransactionInput,
+  type SubmitSignedTransactionInput,
+  type TransactionExecutionResult,
+  type TransactionObservationResult,
+} from "./signing.js";
+import {
+  assertRuntimeObject,
   buildAccountLedgerKeyXdr,
   buildContractDataLedgerKeyXdr,
   buildTrustlineLedgerKeyXdr,
@@ -88,12 +103,21 @@ export interface RpcServerAdapter {
   getNetwork(): Promise<rpc.Api.GetNetworkResponse>;
   getLatestLedger(): Promise<rpc.Api.GetLatestLedgerResponse>;
   getLedgerEntries(...keys: xdr.LedgerKey[]): Promise<rpc.Api.GetLedgerEntriesResponse>;
+  sendTransaction?(transaction: Transaction): Promise<rpc.Api.SendTransactionResponse>;
+  getTransaction?(hash: string): Promise<rpc.Api.GetTransactionResponse>;
+}
+
+export interface RpcRuntimeHooks {
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
 }
 
 const INTERNAL_ADAPTER_SYMBOL = Symbol("reseed.stellar.internalAdapter");
+const INTERNAL_RUNTIME_SYMBOL = Symbol("reseed.stellar.internalRuntime");
 
 interface InternalClientOptions extends StellarRpcClientOptions {
   readonly [INTERNAL_ADAPTER_SYMBOL]?: RpcServerAdapter;
+  readonly [INTERNAL_RUNTIME_SYMBOL]?: RpcRuntimeHooks;
 }
 
 /**
@@ -107,9 +131,17 @@ interface InternalClientOptions extends StellarRpcClientOptions {
 export class StellarRpcClient {
   readonly config: NetworkConfig;
   readonly #server: RpcServerAdapter;
+  readonly #sleepFn: (ms: number) => Promise<void>;
+  readonly #nowFn: () => number;
 
   constructor(network: SupportedNetwork, options: StellarRpcClientOptions = {}) {
     this.config = resolveNetworkConfig(network, options.rpcUrl);
+    const runtimeHooks = (options as InternalClientOptions)[INTERNAL_RUNTIME_SYMBOL];
+    this.#sleepFn =
+      runtimeHooks?.sleep ??
+      ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    this.#nowFn = runtimeHooks?.now ?? (() => Date.now());
+
     const internalAdapter = (options as InternalClientOptions)[INTERNAL_ADAPTER_SYMBOL];
     if (internalAdapter !== undefined) {
       this.#server = internalAdapter;
@@ -355,23 +387,412 @@ export class StellarRpcClient {
     const [health, network] = await Promise.all([this.getHealth(), this.getNetwork()]);
     return { health, network };
   }
+
+  /**
+   * Submits a signed classic transaction **once** via Stellar RPC `sendTransaction`.
+   *
+   * Enforces:
+   * - Mainnet passphrase refusal and independent ADR-0007 `allowPayments: true` guard.
+   * - Permanent zero automatic resubmission (`MAX_SEND_TRANSACTION_RETRIES = 0`).
+   * - Conservative `ERROR` classification: only `"failed"` when reliable `TransactionResult`
+   *   evidence is present; incomplete errors, `TRY_AGAIN_LATER`, hash mismatches, and
+   *   transport/timeout errors are classified conservatively as `"unknown"`.
+   *
+   * @see https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/sendTransaction
+   */
+  async sendSignedTransaction(
+    input: SubmitSignedTransactionInput,
+  ): Promise<TransactionExecutionResult> {
+    assertNotMainnetPassphrase(this.config.passphrase);
+    assertRuntimeObject(input, "Submission input must be a non-null object.");
+
+    const decoded = decodeClassicTransactionEnvelopeInternal({
+      network: this.config.name,
+      envelopeBase64: input.signedTransactionXdr,
+      label: "signedTransactionXdr",
+      requireSigned: true,
+      allowPayments: input.allowPayments,
+      operationContext: "submit",
+    });
+
+    if (this.#server.sendTransaction === undefined) {
+      throw new RpcRequestError(
+        "sendTransaction",
+        "Configured RPC server adapter does not implement sendTransaction.",
+      );
+    }
+
+    const baseMetadata = {
+      network: this.config.name,
+      txHash: decoded.txHash,
+      sourceAccount: decoded.transaction.source,
+      transactionSequence: decoded.transaction.sequence,
+      operationCount: decoded.operationTypes.length,
+      sendAttempts: 1 as const,
+      pollAttempts: 0,
+      resubmissionProhibited: true as const,
+    };
+
+    let response: rpc.Api.SendTransactionResponse;
+    try {
+      response = await this.#server.sendTransaction(decoded.transaction);
+    } catch (error) {
+      const detail = sanitizeErrorMessage(error instanceof Error ? error.message : String(error));
+      return {
+        ...baseMetadata,
+        outcome: "unknown",
+        ambiguous: true,
+        diagnostic: `sendTransaction transport/RPC error (${detail}); settlement on-ledger is ambiguous. Verify via getTransaction(${decoded.txHash}) and do not blindly resubmit.`,
+      };
+    }
+
+    if (
+      typeof response.hash !== "string" ||
+      response.hash.toLowerCase() !== decoded.txHash.toLowerCase()
+    ) {
+      return {
+        ...baseMetadata,
+        outcome: "unknown",
+        ambiguous: true,
+        ...(typeof response.latestLedger === "number" ? { latestLedger: response.latestLedger } : {}),
+        diagnostic: `sendTransaction returned unexpected or mismatched transaction hash; expected ${decoded.txHash}. Verify ledger state before taking further action.`,
+      };
+    }
+
+    const latestLedgerField =
+      typeof response.latestLedger === "number" ? { latestLedger: response.latestLedger } : {};
+
+    switch (response.status) {
+      case "PENDING":
+      case "DUPLICATE":
+        return {
+          ...baseMetadata,
+          ...latestLedgerField,
+          outcome: "pending",
+          ambiguous: true,
+          sendStatus: response.status,
+          diagnostic: `Transaction accepted/enqueued by RPC with status ${response.status}. Poll getTransaction(${decoded.txHash}) to observe ledger outcome; do not blindly resubmit.`,
+        };
+      case "TRY_AGAIN_LATER":
+        return {
+          ...baseMetadata,
+          ...latestLedgerField,
+          outcome: "unknown",
+          ambiguous: true,
+          sendStatus: "TRY_AGAIN_LATER",
+          diagnostic: `RPC returned TRY_AGAIN_LATER; automatic retries are disabled (ADR-0007 D3). Reconcile ledger state or query getTransaction(${decoded.txHash}) before any explicit resubmission.`,
+        };
+      case "ERROR": {
+        const evidence = extractTransactionResultEvidenceInternal(response.errorResult);
+        if (evidence === null) {
+          return {
+            ...baseMetadata,
+            ...latestLedgerField,
+            outcome: "unknown",
+            ambiguous: true,
+            sendStatus: "ERROR",
+            diagnostic: `RPC returned status ERROR without reliable TransactionResult XDR evidence; outcome is classified conservatively as unknown. Check getTransaction(${decoded.txHash}) or reconcile ledger before retrying.`,
+          };
+        }
+        if (evidence.resultCode === "txSuccess") {
+          return {
+            ...baseMetadata,
+            ...latestLedgerField,
+            outcome: "unknown",
+            ambiguous: true,
+            sendStatus: "ERROR",
+            resultXdr: evidence.resultXdr,
+            resultCode: evidence.resultCode,
+            diagnostic: `RPC returned status ERROR with contradictory TransactionResult code txSuccess; outcome is classified conservatively as unknown. Check getTransaction(${decoded.txHash}) or reconcile ledger before retrying.`,
+          };
+        }
+        return {
+          ...baseMetadata,
+          ...latestLedgerField,
+          outcome: "failed",
+          ambiguous: false,
+          sendStatus: "ERROR",
+          resultXdr: evidence.resultXdr,
+          resultCode: evidence.resultCode,
+          diagnostic: `Transaction rejected by Stellar RPC (status ERROR, result ${evidence.resultCode}).`,
+        };
+      }
+      default: {
+        const unexpectedStatus: string = String((response as { status?: unknown }).status);
+        return {
+          ...baseMetadata,
+          ...latestLedgerField,
+          outcome: "unknown",
+          ambiguous: true,
+          diagnostic: `sendTransaction returned unrecognized status "${sanitizeErrorMessage(unexpectedStatus)}"; outcome classified conservatively as unknown.`,
+        };
+      }
+    }
+  }
+
+  /**
+   * Queries Stellar RPC `getTransaction` once for a canonical SHA-256 `txHash` and
+   * classifies the observation into `success`, `failed`, `pending`, or `unknown`.
+   *
+   * @see https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getTransaction
+   */
+  async getTransactionStatus(txHash: string): Promise<TransactionObservationResult> {
+    assertNotMainnetPassphrase(this.config.passphrase);
+    const normalizedHash = normalizeAndValidateTxHashInternal(txHash);
+
+    if (this.#server.getTransaction === undefined) {
+      throw new RpcRequestError(
+        "getTransaction",
+        "Configured RPC server adapter does not implement getTransaction.",
+      );
+    }
+
+    let response: rpc.Api.GetTransactionResponse;
+    try {
+      response = await this.#server.getTransaction(normalizedHash);
+    } catch (error) {
+      const detail = sanitizeErrorMessage(error instanceof Error ? error.message : String(error));
+      return {
+        outcome: "unknown",
+        ambiguous: true,
+        network: this.config.name,
+        txHash: normalizedHash,
+        diagnostic: `getTransaction RPC/transport error (${detail}); ledger outcome for ${normalizedHash} remains unknown.`,
+      };
+    }
+
+    if (
+      typeof response.txHash !== "string" ||
+      response.txHash.toLowerCase() !== normalizedHash
+    ) {
+      return {
+        outcome: "unknown",
+        ambiguous: true,
+        network: this.config.name,
+        txHash: normalizedHash,
+        ...(typeof response.latestLedger === "number" ? { latestLedger: response.latestLedger } : {}),
+        diagnostic: `getTransaction returned mismatched transaction hash for ${normalizedHash}; outcome classified conservatively as unknown.`,
+      };
+    }
+
+    const latestLedgerField =
+      typeof response.latestLedger === "number" ? { latestLedger: response.latestLedger } : {};
+
+    switch (response.status) {
+      case rpc.Api.GetTransactionStatus.NOT_FOUND:
+        return {
+          outcome: "pending",
+          ambiguous: true,
+          network: this.config.name,
+          txHash: normalizedHash,
+          getStatus: "NOT_FOUND",
+          ...latestLedgerField,
+          diagnostic: `Transaction ${normalizedHash} returned NOT_FOUND; it may still be pending or outside RPC retention. NOT_FOUND is not proof it was never submitted.`,
+        };
+      case rpc.Api.GetTransactionStatus.SUCCESS:
+        return classifyTerminalGetTransactionResponse(
+          this.config.name,
+          normalizedHash,
+          "SUCCESS",
+          response,
+          latestLedgerField,
+        );
+      case rpc.Api.GetTransactionStatus.FAILED:
+        return classifyTerminalGetTransactionResponse(
+          this.config.name,
+          normalizedHash,
+          "FAILED",
+          response,
+          latestLedgerField,
+        );
+      default: {
+        const unexpectedStatus: string = String((response as { status?: unknown }).status);
+        return {
+          outcome: "unknown",
+          ambiguous: true,
+          network: this.config.name,
+          txHash: normalizedHash,
+          ...latestLedgerField,
+          diagnostic: `getTransaction returned unrecognized status "${sanitizeErrorMessage(unexpectedStatus)}"; outcome classified conservatively as unknown.`,
+        };
+      }
+    }
+  }
+
+  /**
+   * Submits a signed classic transaction **once** via `sendTransaction` and—only when
+   * RPC returns `PENDING` or `DUPLICATE`—polls `getTransaction` within bounded
+   * attempt, interval, and timeout limits.
+   *
+   * Never automatically resubmits on `TRY_AGAIN_LATER`, `NOT_FOUND`, timeouts, or errors.
+   */
+  async submitAndPollTransaction(
+    input: SubmitAndPollTransactionInput,
+  ): Promise<TransactionExecutionResult> {
+    assertNotMainnetPassphrase(this.config.passphrase);
+    assertRuntimeObject(input, "Submission input must be a non-null object.");
+    const pollConfig = validatePollOptionsInternal(input);
+    const sendResult = await this.sendSignedTransaction(input);
+
+    if (sendResult.outcome !== "pending") {
+      return sendResult;
+    }
+
+    const sendStatus: RpcSendTransactionStatus | undefined = sendResult.sendStatus;
+    const startedAt = this.#nowFn();
+
+    for (let attempt = 1; attempt <= pollConfig.maxPollAttempts; attempt++) {
+      const observation = await this.getTransactionStatus(sendResult.txHash);
+      const latestLedger = observation.latestLedger ?? sendResult.latestLedger;
+      const latestLedgerField = latestLedger !== undefined ? { latestLedger } : {};
+
+      if (
+        observation.outcome === "success" ||
+        observation.outcome === "failed" ||
+        observation.outcome === "unknown"
+      ) {
+        return {
+          outcome: observation.outcome,
+          ambiguous: observation.ambiguous,
+          resubmissionProhibited: true,
+          network: this.config.name,
+          txHash: sendResult.txHash,
+          sourceAccount: sendResult.sourceAccount,
+          transactionSequence: sendResult.transactionSequence,
+          operationCount: sendResult.operationCount,
+          sendAttempts: 1,
+          pollAttempts: attempt,
+          ...(sendStatus !== undefined ? { sendStatus } : {}),
+          ...(observation.getStatus !== undefined ? { getStatus: observation.getStatus } : {}),
+          ...latestLedgerField,
+          ...(observation.ledger !== undefined ? { ledger: observation.ledger } : {}),
+          ...(observation.createdAt !== undefined ? { createdAt: observation.createdAt } : {}),
+          ...(observation.applicationOrder !== undefined
+            ? { applicationOrder: observation.applicationOrder }
+            : {}),
+          ...(observation.feeBump !== undefined ? { feeBump: observation.feeBump } : {}),
+          ...(observation.resultXdr !== undefined ? { resultXdr: observation.resultXdr } : {}),
+          ...(observation.resultCode !== undefined ? { resultCode: observation.resultCode } : {}),
+          ...(observation.envelopeXdr !== undefined ? { envelopeXdr: observation.envelopeXdr } : {}),
+          diagnostic: observation.diagnostic,
+        };
+      }
+
+      const elapsedMs = Math.max(0, this.#nowFn() - startedAt);
+      if (attempt >= pollConfig.maxPollAttempts || elapsedMs >= pollConfig.timeoutMs) {
+        const getStatus: RpcGetTransactionStatus | undefined = observation.getStatus;
+        return {
+          outcome: "pending",
+          ambiguous: true,
+          resubmissionProhibited: true,
+          network: this.config.name,
+          txHash: sendResult.txHash,
+          sourceAccount: sendResult.sourceAccount,
+          transactionSequence: sendResult.transactionSequence,
+          operationCount: sendResult.operationCount,
+          sendAttempts: 1,
+          pollAttempts: attempt,
+          ...(sendStatus !== undefined ? { sendStatus } : {}),
+          ...(getStatus !== undefined ? { getStatus } : {}),
+          ...latestLedgerField,
+          diagnostic: `Transaction ${sendResult.txHash} remained NOT_FOUND after ${String(attempt)} poll attempt(s) (${String(elapsedMs)}ms). Bounded polling exhaustion is not proof the transaction was never submitted; do not blindly resubmit.`,
+        };
+      }
+
+      const remainingMs = pollConfig.timeoutMs - elapsedMs;
+      const delayMs = Math.min(pollConfig.pollIntervalMs, remainingMs);
+      if (delayMs > 0) {
+        await this.#sleepFn(delayMs);
+      }
+    }
+
+    return sendResult;
+  }
 }
 
 /**
  * Internal test factory allowing dependency-injected {@link RpcServerAdapter}
- * without exposing `@stellar/stellar-sdk` types in {@link StellarRpcClient}'s
- * public constructor signature.
+ * and optional clock/sleep hooks without exposing `@stellar/stellar-sdk` types
+ * in {@link StellarRpcClient}'s public constructor signature.
  */
 export function createRpcClientWithAdapter(
   network: SupportedNetwork,
   adapter: RpcServerAdapter,
   options: StellarRpcClientOptions = {},
+  runtimeHooks?: RpcRuntimeHooks,
 ): StellarRpcClient {
   const internalOptions: InternalClientOptions = {
     ...options,
     [INTERNAL_ADAPTER_SYMBOL]: adapter,
+    ...(runtimeHooks !== undefined ? { [INTERNAL_RUNTIME_SYMBOL]: runtimeHooks } : {}),
   };
   return new StellarRpcClient(network, internalOptions);
+}
+
+function classifyTerminalGetTransactionResponse(
+  network: SupportedNetwork,
+  txHash: string,
+  expectedStatus: "SUCCESS" | "FAILED",
+  response: rpc.Api.GetSuccessfulTransactionResponse | rpc.Api.GetFailedTransactionResponse,
+  latestLedgerField: { readonly latestLedger?: number },
+): TransactionObservationResult {
+  const evidence = extractTransactionResultEvidenceInternal(response.resultXdr);
+  const envelopeXdr = extractEnvelopeBase64Internal(response.envelopeXdr);
+
+  if (evidence === null) {
+    return {
+      outcome: "unknown",
+      ambiguous: true,
+      network,
+      txHash,
+      getStatus: expectedStatus,
+      ...latestLedgerField,
+      ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
+      diagnostic: `getTransaction reported ${expectedStatus} without reliable TransactionResult XDR evidence; classified conservatively as unknown.`,
+    };
+  }
+
+  const agrees =
+    expectedStatus === "SUCCESS"
+      ? evidence.resultCode === "txSuccess"
+      : evidence.resultCode !== "txSuccess";
+
+  if (!agrees) {
+    return {
+      outcome: "unknown",
+      ambiguous: true,
+      network,
+      txHash,
+      getStatus: expectedStatus,
+      ...latestLedgerField,
+      resultXdr: evidence.resultXdr,
+      resultCode: evidence.resultCode,
+      ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
+      diagnostic: `getTransaction reported ${expectedStatus} with contradictory TransactionResult code ${evidence.resultCode}; classified conservatively as unknown.`,
+    };
+  }
+
+  const outcome = expectedStatus === "SUCCESS" ? ("success" as const) : ("failed" as const);
+  const verb = expectedStatus === "SUCCESS" ? "confirmed" : "failed";
+
+  return {
+    outcome,
+    ambiguous: false,
+    network,
+    txHash,
+    getStatus: expectedStatus,
+    ...latestLedgerField,
+    ...(typeof response.ledger === "number" ? { ledger: response.ledger } : {}),
+    ...(typeof response.createdAt === "number" ? { createdAt: response.createdAt } : {}),
+    ...(typeof response.applicationOrder === "number"
+      ? { applicationOrder: response.applicationOrder }
+      : {}),
+    ...(typeof response.feeBump === "boolean" ? { feeBump: response.feeBump } : {}),
+    resultXdr: evidence.resultXdr,
+    resultCode: evidence.resultCode,
+    ...(envelopeXdr !== undefined ? { envelopeXdr } : {}),
+    diagnostic: `Transaction ${txHash} ${verb} on ledger ${String(response.ledger)} (${evidence.resultCode}).`,
+  };
 }
 
 function coerceRpcString(value: unknown): string {
