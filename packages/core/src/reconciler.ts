@@ -1,0 +1,1001 @@
+import {
+  MainnetRefusedError,
+  NetworkMismatchError,
+  STELLAR_ACCOUNT_FLAGS,
+  assertNetworkPassphraseMatches,
+  assertNotMainnetPassphrase,
+  assertSupportedNetworkName,
+  deriveAccountPublicKey,
+  deriveSacId,
+  getExpectedPassphrase,
+  parseStellarAmountString,
+  sanitizeErrorMessage,
+  type ContractDataKeyInput,
+  type DecodedAccountEntry,
+  type DecodedContractDataEntry,
+  type DecodedTrustlineEntry,
+  type IssuedAssetRef,
+  type RpcHealth,
+  type RpcLatestLedger,
+  type RpcNetworkInfo,
+} from "@reseed/stellar";
+import {
+  createReconciliationDiagnostic,
+  type ReconciliationDiagnostic,
+} from "./errors.js";
+import type {
+  ManifestAccountOptions,
+  ManifestSigner,
+  ReseedManifest,
+} from "./manifest.js";
+import type { ExecutionPlan, ExecutionPlanStep, ExecutionPlanStepKind } from "./planner.js";
+import {
+  buildIncompleteResetResult,
+  detectNetworkReset,
+  type LedgerCheckpoint,
+  type ResetDetectionResult,
+} from "./reset-detector.js";
+
+/** Max signed 64-bit trustline limit in Stellar stroops when `trustline.limit` is omitted. */
+const MAX_STELLAR_LIMIT_STROOPS = "9223372036854775807";
+const STROOPS_PER_UNIT = 10_000_000n;
+const RFC4648_BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function decimalAmountToStroops(validatedDecimal: string): bigint {
+  const [wholePart = "0", fracPart = ""] = validatedDecimal.split(".");
+  return BigInt(wholePart) * STROOPS_PER_UNIT + BigInt(fracPart.padEnd(7, "0"));
+}
+
+/**
+ * Minimal read-only Stellar RPC client contract consumed by {@link reconcileExecutionPlan}.
+ * Structurally compatible with `@reseed/stellar`'s `StellarRpcClient` without importing
+ * any `@stellar/stellar-sdk` types into `@reseed/core`.
+ */
+export interface LedgerStateReader {
+  getNetwork(): Promise<RpcNetworkInfo>;
+  getHealth?(): Promise<RpcHealth>;
+  getLatestLedger?(): Promise<RpcLatestLedger>;
+  getAccountEntry(accountId: string): Promise<DecodedAccountEntry | null>;
+  getTrustlineEntry(accountId: string, asset: IssuedAssetRef): Promise<DecodedTrustlineEntry | null>;
+  getContractDataEntry(
+    contractId: string,
+    key: ContractDataKeyInput,
+  ): Promise<DecodedContractDataEntry | null>;
+}
+
+export type ResourceReconciliationStatus = "present" | "missing" | "drifted" | "unknown";
+
+export type PlannedActionKind =
+  | "none"
+  | "create"
+  | "fund"
+  | "update"
+  | "establishTrustline"
+  | "deploySac"
+  | "payment";
+
+export interface ReconciliationAction {
+  readonly kind: PlannedActionKind;
+  readonly stepId: string;
+  readonly stepKind: ExecutionPlanStepKind;
+  readonly path: string;
+  readonly description: string;
+  readonly targetAddress?: string;
+}
+
+export interface ReconciledPlanStep {
+  readonly step: ExecutionPlanStep;
+  readonly status: ResourceReconciliationStatus;
+  readonly action: ReconciliationAction;
+  readonly reasons: readonly string[];
+  readonly resolvedTargetAddress?: string;
+}
+
+export interface ReconciliationSummary {
+  readonly totalSteps: number;
+  readonly present: number;
+  readonly missing: number;
+  readonly drifted: number;
+  readonly unknown: number;
+  readonly actionCount: number;
+}
+
+export interface ReconcileExecutionPlanOptions {
+  /**
+   * Optional caller-supplied root seed when `manifest.seed.mode === "env"`.
+   * `@reseed/core` never reads `process.env` directly and never persists or echoes this value.
+   */
+  readonly rootSeed?: string;
+  /** Optional prior ledger checkpoint for integrated reset detection. */
+  readonly previousCheckpoint?: LedgerCheckpoint;
+}
+
+/**
+ * Full read-only reconciliation report produced against live Stellar RPC state.
+ * Planning & reconciliation never sign or submit transactions.
+ */
+export interface ReconciliationReport {
+  readonly signed: false;
+  readonly submitted: false;
+  readonly network: ReseedManifest["network"];
+  readonly networkPassphrase: string;
+  readonly steps: readonly ReconciledPlanStep[];
+  readonly actions: readonly ReconciliationAction[];
+  readonly summary: ReconciliationSummary;
+  readonly diagnostics: readonly ReconciliationDiagnostic[];
+  readonly currentCheckpoint?: LedgerCheckpoint;
+  readonly resetDetection?: ResetDetectionResult;
+}
+
+interface CachedRpcLookup<T> {
+  readonly ok: boolean;
+  readonly value: T | null;
+  readonly errorMessage?: string;
+}
+
+function decodeStrKeyHashHex(strKey: string): string | undefined {
+  if (!/^[A-Z2-7]{56}$/.test(strKey)) {
+    return undefined;
+  }
+  const bytes = new Uint8Array(35);
+  let bitBuffer = 0;
+  let bitCount = 0;
+  let outIndex = 0;
+  for (let i = 0; i < strKey.length; i++) {
+    const val = RFC4648_BASE32_ALPHABET.indexOf(strKey.charAt(i));
+    if (val < 0) {
+      return undefined;
+    }
+    bitBuffer = (bitBuffer << 5) | val;
+    bitCount += 5;
+    if (bitCount >= 8) {
+      bitCount -= 8;
+      bytes[outIndex++] = (bitBuffer >>> bitCount) & 0xff;
+    }
+  }
+  if (outIndex !== 35) {
+    return undefined;
+  }
+  let hex = "";
+  for (let i = 1; i < 33; i++) {
+    hex += (bytes[i] ?? 0).toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+function resolveSignerSpec(
+  signer: ManifestSigner,
+  accountAddressByAlias: ReadonlyMap<string, string>,
+): { readonly type: DecodedAccountEntry["signers"][number]["type"]; readonly key: string } | undefined {
+  switch (signer.type) {
+    case "account": {
+      const targetAddress = accountAddressByAlias.get(signer.alias);
+      return targetAddress !== undefined ? { type: "ed25519", key: targetAddress } : undefined;
+    }
+    case "ed25519PublicKey":
+      return { type: "ed25519", key: signer.publicKey };
+    case "sha256Hash":
+      return { type: "sha256Hash", key: signer.hashHex.toLowerCase() };
+    case "preAuthTx":
+      return { type: "preAuthTx", key: signer.hashHex.toLowerCase() };
+    case "signedPayload":
+      return { type: "signedPayload", key: signer.payloadStrKey };
+  }
+}
+
+function observedSignerMatches(
+  observed: DecodedAccountEntry["signers"][number],
+  expectedType: DecodedAccountEntry["signers"][number]["type"],
+  expectedKey: string,
+): boolean {
+  if (observed.type !== expectedType) {
+    return false;
+  }
+  if (expectedType === "sha256Hash" || expectedType === "preAuthTx") {
+    const decodedHex = decodeStrKeyHashHex(observed.key);
+    return decodedHex !== undefined && decodedHex === expectedKey;
+  }
+  return observed.key === expectedKey;
+}
+
+function compareAccountOptions(
+  options: ManifestAccountOptions,
+  entry: DecodedAccountEntry,
+  accountAddressByAlias: ReadonlyMap<string, string>,
+): {
+  readonly drifts: string[];
+  readonly unobservable: string[];
+  readonly unknownSignerAlias: string | undefined;
+} {
+  const drifts: string[] = [];
+  const unobservable: string[] = [];
+  let unknownSignerAlias: string | undefined;
+
+  for (const flag of options.setFlags ?? []) {
+    const bit = STELLAR_ACCOUNT_FLAGS[flag];
+    if ((entry.flags & bit) !== bit) {
+      drifts.push(`Flag "${flag}" is not set on ledger.`);
+    }
+  }
+
+  for (const flag of options.clearFlags ?? []) {
+    const bit = STELLAR_ACCOUNT_FLAGS[flag];
+    if ((entry.flags & bit) !== 0) {
+      drifts.push(`Flag "${flag}" is still set on ledger (expected cleared).`);
+    }
+  }
+
+  if (options.thresholds !== undefined) {
+    const t = options.thresholds;
+    if (t.masterWeight !== undefined && entry.thresholds.masterWeight !== t.masterWeight) {
+      drifts.push(
+        `masterWeight is ${String(entry.thresholds.masterWeight)}, expected ${String(t.masterWeight)}.`,
+      );
+    }
+    if (t.low !== undefined && entry.thresholds.low !== t.low) {
+      drifts.push(`lowThreshold is ${String(entry.thresholds.low)}, expected ${String(t.low)}.`);
+    }
+    if (t.medium !== undefined && entry.thresholds.medium !== t.medium) {
+      drifts.push(
+        `mediumThreshold is ${String(entry.thresholds.medium)}, expected ${String(t.medium)}.`,
+      );
+    }
+    if (t.high !== undefined && entry.thresholds.high !== t.high) {
+      drifts.push(
+        `highThreshold is ${String(entry.thresholds.high)}, expected ${String(t.high)}.`,
+      );
+    }
+  }
+
+  if (options.homeDomain !== undefined && entry.homeDomain !== options.homeDomain) {
+    drifts.push(`homeDomain is "${entry.homeDomain}", expected "${options.homeDomain}".`);
+  }
+
+  for (const signer of options.signers ?? []) {
+    const resolved = resolveSignerSpec(signer, accountAddressByAlias);
+    if (resolved === undefined) {
+      if (signer.type === "account") {
+        unknownSignerAlias = signer.alias;
+      }
+      continue;
+    }
+    const existing = entry.signers.find((obs) =>
+      observedSignerMatches(obs, resolved.type, resolved.key),
+    );
+    if (signer.weight === 0) {
+      if (existing !== undefined && existing.weight > 0) {
+        drifts.push(`Signer ${resolved.type} still present with weight ${String(existing.weight)} (expected removed).`);
+      }
+    } else if (existing === undefined) {
+      drifts.push(`Signer ${resolved.type} missing on ledger (expected weight ${String(signer.weight)}).`);
+    } else if (existing.weight !== signer.weight) {
+      drifts.push(
+        `Signer ${resolved.type} weight is ${String(existing.weight)}, expected ${String(signer.weight)}.`,
+      );
+    }
+  }
+
+  if (options.inflationDest !== undefined) {
+    unobservable.push(
+      "AccountEntry DTO does not expose inflationDest; inflationDest drift could not be verified.",
+    );
+  }
+
+  return { drifts, unobservable, unknownSignerAlias };
+}
+
+function stepAction(
+  step: ExecutionPlanStep,
+  kind: PlannedActionKind,
+  description: string,
+  targetAddress?: string,
+): ReconciliationAction {
+  return {
+    kind,
+    stepId: step.id,
+    stepKind: step.kind,
+    path: step.path,
+    description,
+    ...(targetAddress !== undefined ? { targetAddress } : {}),
+  };
+}
+
+/**
+ * Reconciles a deterministic {@link ExecutionPlan} against live Stellar RPC
+ * ledger entries (`getNetwork`, `getAccountEntry`, `getTrustlineEntry`,
+ * `getContractDataEntry`) using Ledger-as-Truth semantics.
+ *
+ * Guarantees:
+ * - Never submits or signs transactions (`signed: false`, `submitted: false`).
+ * - Never mistakes unavailable RPC queries or missing env seeds (`unknown`) for `missing`.
+ * - Never reads `process.env` directly or logs seeds/secrets in reports or diagnostics.
+ */
+export async function reconcileExecutionPlan(
+  plan: ExecutionPlan,
+  reader: LedgerStateReader,
+  options: ReconcileExecutionPlanOptions = {},
+): Promise<ReconciliationReport> {
+  assertSupportedNetworkName(plan.network);
+  const expectedPassphrase = getExpectedPassphrase(plan.network);
+  assertNotMainnetPassphrase(expectedPassphrase);
+
+  const diagnostics: ReconciliationDiagnostic[] = [];
+
+  let networkInfo: RpcNetworkInfo;
+  try {
+    networkInfo = await reader.getNetwork();
+  } catch (err) {
+    if (err instanceof MainnetRefusedError || err instanceof NetworkMismatchError) {
+      throw err;
+    }
+    const msg = sanitizeErrorMessage(
+      err instanceof Error ? err.message : "Failed to fetch network metadata from Stellar RPC.",
+    );
+    diagnostics.push(
+      createReconciliationDiagnostic(
+        "error",
+        "RPC_OBSERVATION_FAILED",
+        "rpc:network",
+        "rpc.network",
+        `RPC getNetwork failed: ${msg}`,
+      ),
+    );
+    const unavailableSteps: ReconciledPlanStep[] = plan.steps.map((step) => ({
+      step,
+      status: "unknown",
+      action: stepAction(
+        step,
+        "none",
+        "Deferred because Stellar RPC network verification failed.",
+      ),
+      reasons: [`Network observation unavailable: ${msg}`],
+    }));
+    const resetDetection =
+      options.previousCheckpoint !== undefined
+        ? buildIncompleteResetResult(
+            `Essential RPC getNetwork observation failed: ${msg}`,
+            options.previousCheckpoint,
+            0,
+          )
+        : undefined;
+    return {
+      signed: false,
+      submitted: false,
+      network: plan.network,
+      networkPassphrase: expectedPassphrase,
+      steps: unavailableSteps,
+      actions: [],
+      summary: summarizeReconciledSteps(unavailableSteps, 0),
+      diagnostics,
+      ...(resetDetection !== undefined ? { resetDetection } : {}),
+    };
+  }
+
+  assertSupportedNetworkName(networkInfo.network);
+  assertNetworkPassphraseMatches(plan.network, networkInfo.passphrase);
+  if (networkInfo.network !== plan.network) {
+    throw new NetworkMismatchError(
+      plan.network,
+      `RPC endpoint reported network "${networkInfo.network}", expected "${plan.network}".`,
+    );
+  }
+
+  let latestLedger: RpcLatestLedger | undefined;
+  if (reader.getLatestLedger !== undefined) {
+    try {
+      latestLedger = await reader.getLatestLedger();
+    } catch (err) {
+      const msg = sanitizeErrorMessage(
+        err instanceof Error ? err.message : "Failed to fetch latest ledger from Stellar RPC.",
+      );
+      diagnostics.push(
+        createReconciliationDiagnostic(
+          "warning",
+          "RPC_OBSERVATION_FAILED",
+          "rpc:latestLedger",
+          "rpc.latestLedger",
+          `RPC getLatestLedger failed: ${msg}`,
+        ),
+      );
+    }
+  }
+
+  let health: RpcHealth | undefined;
+  if (reader.getHealth !== undefined) {
+    try {
+      health = await reader.getHealth();
+    } catch (err) {
+      const msg = sanitizeErrorMessage(
+        err instanceof Error ? err.message : "Failed to fetch RPC health.",
+      );
+      diagnostics.push(
+        createReconciliationDiagnostic(
+          "warning",
+          "RPC_OBSERVATION_FAILED",
+          "rpc:health",
+          "rpc.health",
+          `RPC getHealth failed: ${msg}`,
+        ),
+      );
+    }
+  }
+
+  const currentCheckpoint: LedgerCheckpoint | undefined =
+    latestLedger !== undefined
+      ? {
+          network: networkInfo.network,
+          networkPassphrase: networkInfo.passphrase,
+          ledgerSequence: latestLedger.sequence,
+          ledgerId: latestLedger.id,
+          closeTime: latestLedger.closeTime,
+          ...(health !== undefined ? { oldestLedger: health.oldestLedger } : {}),
+          protocolVersion: latestLedger.protocolVersion,
+        }
+      : undefined;
+
+  // Determine effective root seed for derived accounts without ever mutating or exposing it.
+  const effectiveSeed =
+    plan.manifest.seed?.mode === "inlineTestSeed"
+      ? plan.manifest.seed.value
+      : options.rootSeed;
+
+  let rootSeedInvalid = false;
+  if (
+    effectiveSeed !== undefined &&
+    plan.manifest.accounts.some((a) => a.source === "derived")
+  ) {
+    try {
+      const sampleAlias = plan.manifest.accounts.find((a) => a.source === "derived")?.alias;
+      if (sampleAlias !== undefined) {
+        deriveAccountPublicKey({
+          rootSeed: effectiveSeed,
+          network: plan.network,
+          alias: sampleAlias,
+        });
+      }
+    } catch (err) {
+      rootSeedInvalid = true;
+      diagnostics.push(
+        createReconciliationDiagnostic(
+          "error",
+          "INVALID_ROOT_SEED",
+          "seed",
+          "seed",
+          err instanceof Error
+            ? `Provided root seed is invalid for derivation: ${err.message}`
+            : "Provided root seed is invalid for derivation.",
+        ),
+      );
+    }
+  }
+
+  const accountAddressByAlias = new Map<string, string>();
+  for (const account of plan.manifest.accounts) {
+    if (account.source === "external") {
+      accountAddressByAlias.set(account.alias, account.publicKey);
+    } else if (effectiveSeed !== undefined && !rootSeedInvalid) {
+      const derived = deriveAccountPublicKey({
+        rootSeed: effectiveSeed,
+        network: plan.network,
+        alias: account.alias,
+      });
+      accountAddressByAlias.set(account.alias, derived.publicKey);
+    }
+  }
+
+  if (
+    plan.manifest.seed?.mode === "env" &&
+    options.rootSeed === undefined &&
+    plan.manifest.accounts.some((a) => a.source === "derived")
+  ) {
+    diagnostics.push(
+      createReconciliationDiagnostic(
+        "warning",
+        "MISSING_ROOT_SEED",
+        "seed",
+        "seed",
+        "Env-mode derived account addresses could not be derived because rootSeed was omitted; affected resources are marked unknown.",
+      ),
+    );
+  }
+
+  // Memoize RPC ledger lookups per reconciliation run.
+  const accountCache = new Map<string, CachedRpcLookup<DecodedAccountEntry>>();
+  const trustlineCache = new Map<string, CachedRpcLookup<DecodedTrustlineEntry>>();
+  const sacCache = new Map<string, CachedRpcLookup<DecodedContractDataEntry>>();
+
+  const loadAccount = async (
+    accountId: string,
+    step: ExecutionPlanStep,
+  ): Promise<CachedRpcLookup<DecodedAccountEntry>> => {
+    const cached = accountCache.get(accountId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    try {
+      const entry = await reader.getAccountEntry(accountId);
+      const res: CachedRpcLookup<DecodedAccountEntry> = { ok: true, value: entry };
+      accountCache.set(accountId, res);
+      return res;
+    } catch (err) {
+      const msg = sanitizeErrorMessage(
+        err instanceof Error ? err.message : "Failed to query AccountEntry from Stellar RPC.",
+      );
+      const res: CachedRpcLookup<DecodedAccountEntry> = {
+        ok: false,
+        value: null,
+        errorMessage: msg,
+      };
+      accountCache.set(accountId, res);
+      diagnostics.push(
+        createReconciliationDiagnostic(
+          "error",
+          "RPC_OBSERVATION_FAILED",
+          step.id,
+          step.path,
+          `RPC getAccountEntry failed for ${accountId}: ${msg}`,
+        ),
+      );
+      return res;
+    }
+  };
+
+  const loadTrustline = async (
+    accountId: string,
+    asset: IssuedAssetRef,
+    step: ExecutionPlanStep,
+  ): Promise<CachedRpcLookup<DecodedTrustlineEntry>> => {
+    const key = `${accountId}|${asset.code}:${asset.issuer}`;
+    const cached = trustlineCache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+    try {
+      const entry = await reader.getTrustlineEntry(accountId, asset);
+      const res: CachedRpcLookup<DecodedTrustlineEntry> = { ok: true, value: entry };
+      trustlineCache.set(key, res);
+      return res;
+    } catch (err) {
+      const msg = sanitizeErrorMessage(
+        err instanceof Error ? err.message : "Failed to query TrustLineEntry from Stellar RPC.",
+      );
+      const res: CachedRpcLookup<DecodedTrustlineEntry> = {
+        ok: false,
+        value: null,
+        errorMessage: msg,
+      };
+      trustlineCache.set(key, res);
+      diagnostics.push(
+        createReconciliationDiagnostic(
+          "error",
+          "RPC_OBSERVATION_FAILED",
+          step.id,
+          step.path,
+          `RPC getTrustlineEntry failed for ${accountId} (${asset.code}): ${msg}`,
+        ),
+      );
+      return res;
+    }
+  };
+
+  const loadSacInstance = async (
+    sacId: string,
+    step: ExecutionPlanStep,
+  ): Promise<CachedRpcLookup<DecodedContractDataEntry>> => {
+    const cached = sacCache.get(sacId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    try {
+      const entry = await reader.getContractDataEntry(sacId, { kind: "instance" });
+      const res: CachedRpcLookup<DecodedContractDataEntry> = { ok: true, value: entry };
+      sacCache.set(sacId, res);
+      return res;
+    } catch (err) {
+      const msg = sanitizeErrorMessage(
+        err instanceof Error ? err.message : "Failed to query SAC instance from Stellar RPC.",
+      );
+      const res: CachedRpcLookup<DecodedContractDataEntry> = {
+        ok: false,
+        value: null,
+        errorMessage: msg,
+      };
+      sacCache.set(sacId, res);
+      diagnostics.push(
+        createReconciliationDiagnostic(
+          "error",
+          "RPC_OBSERVATION_FAILED",
+          step.id,
+          step.path,
+          `RPC getContractDataEntry failed for SAC ${sacId}: ${msg}`,
+        ),
+      );
+      return res;
+    }
+  };
+
+  const accountStatusByAlias = new Map<string, ResourceReconciliationStatus>();
+  const reconciledSteps: ReconciledPlanStep[] = [];
+  const actions: ReconciliationAction[] = [];
+
+  for (const step of plan.steps) {
+    let status: ResourceReconciliationStatus = "unknown";
+    let action: ReconciliationAction = stepAction(step, "none", "No action required.");
+    const reasons: string[] = [];
+    let resolvedTargetAddress: string | undefined;
+
+    switch (step.kind) {
+      case "account": {
+        const accountId = accountAddressByAlias.get(step.account.alias);
+        resolvedTargetAddress = accountId;
+        if (accountId === undefined) {
+          status = "unknown";
+          reasons.push("Derived account public key unavailable without rootSeed.");
+        } else {
+          const lookup = await loadAccount(accountId, step);
+          if (!lookup.ok) {
+            status = "unknown";
+            reasons.push(`Account state unavailable: ${lookup.errorMessage ?? "RPC error"}.`);
+          } else if (lookup.value === null) {
+            status = "missing";
+            reasons.push(`Account ${accountId} does not exist on ledger.`);
+            if (step.account.funding?.method === "friendbot") {
+              action = stepAction(
+                step,
+                "fund",
+                `Fund missing account "${step.account.alias}" via Friendbot.`,
+                accountId,
+              );
+            } else if (step.account.funding?.method === "createAccount") {
+              action = stepAction(
+                step,
+                "create",
+                `Create account "${step.account.alias}" via createAccount from "${step.account.funding.from}" (${step.account.funding.startingBalance} XLM).`,
+                accountId,
+              );
+            } else {
+              action = stepAction(
+                step,
+                "none",
+                `External account "${step.account.alias}" is missing on ledger and specifies no manifest funding.`,
+                accountId,
+              );
+              diagnostics.push(
+                createReconciliationDiagnostic(
+                  "warning",
+                  "MISSING_EXTERNAL_FUNDING",
+                  step.id,
+                  step.path,
+                  `External account "${step.account.alias}" (${accountId}) is missing on ledger and has no manifest funding configuration.`,
+                ),
+              );
+            }
+          } else {
+            status = "present";
+            reasons.push(`Account ${accountId} exists on ledger.`);
+          }
+        }
+        accountStatusByAlias.set(step.account.alias, status);
+        break;
+      }
+
+      case "accountOptions": {
+        const accountId = accountAddressByAlias.get(step.accountAlias);
+        resolvedTargetAddress = accountId;
+        if (accountId === undefined) {
+          status = "unknown";
+          reasons.push("Account public key unavailable without rootSeed.");
+        } else {
+          const lookup = await loadAccount(accountId, step);
+          if (!lookup.ok) {
+            status = "unknown";
+            reasons.push(`Account options unavailable: ${lookup.errorMessage ?? "RPC error"}.`);
+          } else if (lookup.value === null) {
+            status = "missing";
+            reasons.push(`Target account "${step.accountAlias}" does not yet exist on ledger.`);
+            action = stepAction(
+              step,
+              "update",
+              `Apply setOptions configuration to "${step.accountAlias}".`,
+              accountId,
+            );
+          } else {
+            const cmp = compareAccountOptions(step.options, lookup.value, accountAddressByAlias);
+            if (cmp.unobservable.length > 0) {
+              diagnostics.push(
+                createReconciliationDiagnostic(
+                  "info",
+                  "UNOBSERVABLE_INFLATION_DEST",
+                  step.id,
+                  `${step.path}.inflationDest`,
+                  "DecodedAccountEntry does not expose inflationDest; inflationDest comparison skipped.",
+                ),
+              );
+            }
+
+            if (cmp.drifts.length > 0) {
+              status = "drifted";
+              reasons.push(...cmp.drifts, ...cmp.unobservable);
+              action = stepAction(
+                step,
+                "update",
+                `Update account options on "${step.accountAlias}" via setOptions.`,
+                accountId,
+              );
+            } else if (cmp.unknownSignerAlias !== undefined || cmp.unobservable.length > 0) {
+              status = "unknown";
+              if (cmp.unknownSignerAlias !== undefined) {
+                reasons.push(
+                  `Cannot resolve account signer "${cmp.unknownSignerAlias}" address without rootSeed.`,
+                );
+              }
+              reasons.push(...cmp.unobservable);
+            } else {
+              status = "present";
+              reasons.push(`All observed account options on "${step.accountAlias}" match manifest.`);
+            }
+          }
+        }
+        break;
+      }
+
+      case "asset": {
+        const issuerId = accountAddressByAlias.get(step.asset.issuer);
+        resolvedTargetAddress = issuerId;
+        const issuerStatus = accountStatusByAlias.get(step.asset.issuer) ?? "unknown";
+        if (issuerStatus === "present") {
+          status = "present";
+          reasons.push(`Issuer "${step.asset.issuer}" exists on ledger for ${step.asset.code}.`);
+        } else if (issuerStatus === "missing") {
+          status = "missing";
+          reasons.push(`Issuer "${step.asset.issuer}" does not exist on ledger for ${step.asset.code}.`);
+        } else {
+          status = "unknown";
+          reasons.push(`Issuer "${step.asset.issuer}" ledger state is unknown.`);
+        }
+        break;
+      }
+
+      case "trustline": {
+        const holderId = accountAddressByAlias.get(step.trustline.account);
+        const issuerId = accountAddressByAlias.get(step.trustline.resolvedAsset.issuer);
+        resolvedTargetAddress = holderId;
+        if (holderId === undefined || issuerId === undefined) {
+          status = "unknown";
+          reasons.push("Holder or issuer public key unavailable without rootSeed.");
+          break;
+        }
+        const assetRef: IssuedAssetRef = {
+          type: "issued",
+          code: step.trustline.resolvedAsset.code,
+          issuer: issuerId,
+        };
+        const lookup = await loadTrustline(holderId, assetRef, step);
+        if (!lookup.ok) {
+          status = "unknown";
+          reasons.push(`Trustline state unavailable: ${lookup.errorMessage ?? "RPC error"}.`);
+          break;
+        }
+
+        const expectedLimitStroops =
+          step.trustline.limit === undefined
+            ? MAX_STELLAR_LIMIT_STROOPS
+            : decimalAmountToStroops(
+                parseStellarAmountString(step.trustline.limit, {
+                  allowZero: true,
+                  label: "Trustline limit",
+                }),
+              ).toString();
+
+        if (expectedLimitStroops === "0") {
+          if (lookup.value === null) {
+            status = "present";
+            reasons.push(`Deleted trustline for ${assetRef.code} is absent as desired.`);
+          } else {
+            status = "drifted";
+            reasons.push(
+              `Trustline for ${assetRef.code} exists with limit ${lookup.value.limitStroops}, expected removal (0).`,
+            );
+            action = stepAction(
+              step,
+              "establishTrustline",
+              `Remove trustline ${assetRef.code} on "${step.trustline.account}" via changeTrust(limit=0).`,
+              holderId,
+            );
+          }
+          break;
+        }
+
+        if (lookup.value === null) {
+          status = "missing";
+          reasons.push(`Trustline for ${assetRef.code} is missing on account ${holderId}.`);
+          action = stepAction(
+            step,
+            "establishTrustline",
+            `Establish ${assetRef.code} trustline on "${step.trustline.account}" via changeTrust.`,
+            holderId,
+          );
+        } else if (lookup.value.limitStroops !== expectedLimitStroops) {
+          status = "drifted";
+          reasons.push(
+            `Trustline ${assetRef.code} limit is ${lookup.value.limitStroops} stroops, expected ${expectedLimitStroops} stroops.`,
+          );
+          action = stepAction(
+            step,
+            "establishTrustline",
+            `Update ${assetRef.code} trustline limit on "${step.trustline.account}" via changeTrust.`,
+            holderId,
+          );
+        } else {
+          status = "present";
+          reasons.push(`Trustline ${assetRef.code} matches desired limit on ledger.`);
+        }
+        break;
+      }
+
+      case "sac": {
+        let sacId: string | undefined;
+        if (step.sac.resolvedAsset.kind === "native") {
+          sacId = deriveSacId({
+            network: plan.network,
+            asset: { type: "native" },
+          }).contractId;
+        } else {
+          const issuerId = accountAddressByAlias.get(step.sac.resolvedAsset.asset.issuer);
+          if (issuerId !== undefined) {
+            sacId = deriveSacId({
+              network: plan.network,
+              asset: {
+                type: "issued",
+                code: step.sac.resolvedAsset.asset.code,
+                issuer: issuerId,
+              },
+            }).contractId;
+          }
+        }
+        resolvedTargetAddress = sacId;
+        if (sacId === undefined) {
+          status = "unknown";
+          reasons.push("SAC contract ID cannot be derived without issuer public key.");
+          break;
+        }
+
+        const lookup = await loadSacInstance(sacId, step);
+        if (!lookup.ok) {
+          status = "unknown";
+          reasons.push(`SAC contract instance unavailable: ${lookup.errorMessage ?? "RPC error"}.`);
+        } else if (lookup.value === null) {
+          status = "missing";
+          reasons.push(`SAC contract ${sacId} instance is not deployed on ledger.`);
+          action = stepAction(
+            step,
+            "deploySac",
+            `Deploy SAC ${sacId} for asset "${step.sac.asset}".`,
+            sacId,
+          );
+        } else if (lookup.value.instance?.executable.type === "stellarAsset") {
+          status = "present";
+          reasons.push(`SAC contract ${sacId} is deployed on ledger.`);
+        } else {
+          status = "drifted";
+          reasons.push(`Contract ${sacId} exists but executable is not stellarAsset.`);
+          diagnostics.push(
+            createReconciliationDiagnostic(
+              "error",
+              "SAC_TARGET_MISMATCH",
+              step.id,
+              step.path,
+              `Contract ${sacId} executable type is not stellarAsset.`,
+            ),
+          );
+        }
+        break;
+      }
+
+      case "payment": {
+        const toAccountId = accountAddressByAlias.get(step.payment.to);
+        resolvedTargetAddress = toAccountId;
+        status = "unknown";
+        action = stepAction(
+          step,
+          "none",
+          `Manual or idempotency-tracked verification required before executing payment (${step.payment.amount} ${step.payment.asset}).`,
+          toAccountId,
+        );
+        if (toAccountId === undefined) {
+          reasons.push("Recipient account public key unavailable without rootSeed.");
+        }
+        reasons.push(
+          "Payment completion cannot be inferred from account or trustline balances alone because unrelated transfers or subsequent spending cannot be distinguished without transaction history or a durable idempotency mechanism.",
+        );
+        diagnostics.push(
+          createReconciliationDiagnostic(
+            "info",
+            "PAYMENT_UNVERIFIABLE",
+            step.id,
+            step.path,
+            `Payment "${step.id}" (${step.payment.asset}) classified as unknown: Stellar RPC ledger entry balances cannot prove whether this transfer occurred; transaction history or a durable idempotency mechanism is required before emitting an automatic payment action.`,
+          ),
+        );
+        break;
+      }
+    }
+
+    if (action.kind !== "none") {
+      actions.push(action);
+    }
+    reconciledSteps.push({
+      step,
+      status,
+      action,
+      reasons,
+      ...(resolvedTargetAddress !== undefined ? { resolvedTargetAddress } : {}),
+    });
+  }
+
+  const summary = summarizeReconciledSteps(reconciledSteps, actions.length);
+
+  const resetDetection =
+    options.previousCheckpoint === undefined
+      ? undefined
+      : latestLedger !== undefined
+        ? detectNetworkReset({
+            previousCheckpoint: options.previousCheckpoint,
+            currentNetwork: networkInfo,
+            currentLatestLedger: latestLedger,
+            ...(health !== undefined ? { currentHealth: health } : {}),
+            observedMissingCount: summary.missing,
+          })
+        : buildIncompleteResetResult(
+            "Latest ledger observation was unavailable for reset comparison.",
+            options.previousCheckpoint,
+            summary.missing,
+          );
+
+  return {
+    signed: false,
+    submitted: false,
+    network: plan.network,
+    networkPassphrase: expectedPassphrase,
+    steps: reconciledSteps,
+    actions,
+    summary,
+    diagnostics,
+    ...(currentCheckpoint !== undefined ? { currentCheckpoint } : {}),
+    ...(resetDetection !== undefined ? { resetDetection } : {}),
+  };
+}
+
+function summarizeReconciledSteps(
+  steps: readonly ReconciledPlanStep[],
+  actionCount: number,
+): ReconciliationSummary {
+  let present = 0;
+  let missing = 0;
+  let drifted = 0;
+  let unknown = 0;
+  for (const s of steps) {
+    switch (s.status) {
+      case "present":
+        present++;
+        break;
+      case "missing":
+        missing++;
+        break;
+      case "drifted":
+        drifted++;
+        break;
+      case "unknown":
+        unknown++;
+        break;
+    }
+  }
+  return {
+    totalSteps: steps.length,
+    present,
+    missing,
+    drifted,
+    unknown,
+    actionCount,
+  };
+}

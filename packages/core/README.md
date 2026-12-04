@@ -1,6 +1,6 @@
 # `@reseed/core`
 
-Pure manifest schema, validation, and cross-resource reference resolution layer for **Reseed** (`zero @stellar/stellar-sdk` imports).
+Pure manifest schema, validation, cross-resource reference resolution, deterministic DAG planning, Ledger-as-Truth reconciliation, and network reset detection layer for **Reseed** (`zero @stellar/stellar-sdk` imports).
 
 ## Manifest Format (`version: 1`)
 
@@ -8,6 +8,9 @@ Pure manifest schema, validation, and cross-resource reference resolution layer 
 - **Supported networks:** `quickstart`, `testnet`, and `futurenet` exclusively (refuses `mainnet` / `pubnet` / `public`).
 - **Schema entrypoint:** `validateManifestSchema(raw)` / `parseManifestSchema(raw)`.
 - **Reference resolver entrypoint:** `resolveManifestReferences(manifest)` / `validateAndResolveManifest(raw)`.
+- **DAG planner entrypoint:** `buildExecutionPlan(resolved)` / `validateAndBuildExecutionPlan(raw)`.
+- **Reconciler entrypoint:** `reconcileExecutionPlan(plan, reader, options?)`.
+- **Reset detection entrypoint:** `detectNetworkReset(input)` / `inspectNetworkForReset(reader, network, previousCheckpoint?, observedMissingCount?)`.
 
 ## Resource Types & Reference Syntax
 
@@ -61,8 +64,20 @@ Pure manifest schema, validation, and cross-resource reference resolution layer 
 
 Produces deterministic `ManifestDiagnostic` entries for `[schema:UNSUPPORTED_VERSION] version`, `[schema:MAINNET_REFUSED] network`, `[schema:INVALID_ALIAS] accounts[0].alias`, and (once schema passes without `seed`) `[resolver:MISSING_SEED_CONFIG] seed`.
 
+## DAG Planning, Reconciliation & Reset Detection (`Task 9`)
+
+- **Deterministic DAG planner (`planner.ts`):** Splits accounts into creation/funding (`account:<alias>`) and configuration (`account-options:<alias>`), models asset -> trustline -> issued payment and SAC dependencies, enforces active trustline prerequisites for non-issuer issued-asset senders and recipients (issuer exempt), detects dependency cycles (`PLAN_DEPENDENCY_CYCLE`) and missing dependencies (`PLAN_MISSING_DEPENDENCY`), and computes a stable Kahn topological order breaking ties deterministically by resource stage, declaration index, and step ID.
+- **Ledger-as-Truth reconciler (`reconciler.ts`):** Consumes a read-only `LedgerStateReader` (satisfied structurally by `@reseed/stellar`'s `StellarRpcClient`) and classifies each plan step as `present`, `missing`, `drifted`, or `unknown` without ever signing or submitting transactions (`signed: false`, `submitted: false`).
+  - Missing `env` root seeds or failing/incomplete RPC lookups (including `getNetwork`, `getLatestLedger`, or `getHealth`) always produce `unknown` rather than `missing`.
+  - Both native XLM and issued-asset `payments[]` are classified as `unknown` with `PAYMENT_UNVERIFIABLE` and never emit automatic `payment` actions, because current ledger entry balances cannot prove whether specific transfers occurred without transaction history or a durable idempotency mechanism.
+  - `account.options.inflationDest` is reported as `unknown` with diagnostic `UNOBSERVABLE_INFLATION_DEST` because `DecodedAccountEntry` in `@reseed/stellar` does not currently decode `inflationDest`.
+- **Network reset detection (`reset-detector.ts`):** Compares optional `previousCheckpoint` against current `getNetwork`, `getLatestLedger`, and `getHealth` observations (`detectNetworkReset` / `inspectNetworkForReset`).
+  - Returns `conflicting_history_detected` on same-sequence ledger hash divergence (`LEDGER_HASH_DIVERGENCE`) and `suspected_reset` on sequence regression with forward `closeTime` (`SEQUENCE_REGRESSION_FORWARD_TIME`), while keeping absent baselines, minor lag regressions without forward `closeTime`, failed essential RPC observations (`RPC_OBSERVATION_INCOMPLETE`), and missing accounts/contracts `inconclusive` / `not_detected`.
+  - Optional `getHealth` failures do not discard usable `getNetwork` and `getLatestLedger` observations (`RPC_HEALTH_UNAVAILABLE` warning).
+  - Limitations: RPC replica lag, `ledgerRetentionWindow` pruning, clock skew, and distinct instances sharing a network passphrase mean `getLatestLedger` checkpoints cannot provide absolute proof across long-gap resets.
+
 ## Explicit Exclusions
 
 - Custom smart contracts / `.wasm` deployment and initialization
 - Mainnet support and Horizon APIs
-- DAG planning, dependency ordering, ledger reconciliation, reset detection, transaction signing/submission, and CLI commands (deferred to Tasks 9–11)
+- Transaction signing, submission, and CLI commands (deferred to Tasks 10–11)
