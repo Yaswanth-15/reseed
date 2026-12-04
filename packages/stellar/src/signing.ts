@@ -270,6 +270,16 @@ function scrubStellarBoundaryErrorInPlace(
       });
     }
   }
+  if (error instanceof ExternalSignerUnsupportedError && error.alias !== undefined) {
+    const scrubbedAlias = scrubSensitiveText(error.alias, candidateSecrets);
+    if (scrubbedAlias !== error.alias) {
+      Object.defineProperty(error, "alias", {
+        value: scrubbedAlias,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
   const rawCause = (error as { cause?: unknown }).cause;
   if (rawCause !== undefined) {
     Object.defineProperty(error, "cause", {

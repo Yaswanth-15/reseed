@@ -1,5 +1,5 @@
 import { Keypair, Networks, Transaction, xdr } from "@stellar/stellar-sdk";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_TX_POLL_INTERVAL_MS,
   DEFAULT_TX_POLL_MAX_ATTEMPTS,
@@ -27,6 +27,10 @@ import { createRpcClientWithAdapter, type RpcServerAdapter } from "../src/rpc-cl
 
 // Test-only seed vector defined in ADR-0001 §3.2 (never use in production).
 const TEST_ONLY_ROOT_SEED = "reseed-test-only-seed-vector-do-not-use-in-prod";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 function makeBaseRpcAdapter(
   network: "quickstart" | "testnet" | "futurenet",
@@ -828,6 +832,8 @@ describe("packages/stellar in-memory signing and bounded RPC submission (P2-2)",
       const extErr = error as ExternalSignerUnsupportedError;
       expect(extErr.code).toBe("EXTERNAL_SIGNER_UNSUPPORTED");
       expect(extErr.publicKey).toBe(externalPk);
+      expect(extErr.alias).not.toContain(testOnlySeedA);
+      expect(extErr.alias).not.toContain(testOnlySeedB);
       expect(extErr.message).not.toContain(testOnlySeedA);
       expect(extErr.message).not.toContain(testOnlySeedB);
       expect(extErr.stack ?? "").not.toContain(testOnlySeedA);
@@ -856,28 +862,116 @@ describe("packages/stellar in-memory signing and bounded RPC submission (P2-2)",
       expect((error as Error).stack ?? "").not.toContain(testOnlySeedA);
     }
 
-    // 3. Nested cause chains and stack traces containing a supplied rootSeed are scrubbed.
-    const innerCause = new Error(`inner failure with ${testOnlySeedB}`);
-    innerCause.stack = `Error: inner failure with ${testOnlySeedB}\n    at fakeFrame (test.ts:1:1)`;
-    const outerCause = new Error(`outer failure with ${testOnlySeedA}`, { cause: innerCause });
-    const boundaryErr = new InvalidInputError(`boundary failed: ${testOnlySeedA}`);
-    Object.defineProperty(boundaryErr, "cause", {
-      value: outerCause,
+    // 3. Integration-level regression test: force a real signing failure inside
+    // Transaction.prototype.sign carrying both supplied rootSeeds and generic secrets
+    // across message, stack, and nested causes, exercising signTransactionInMemory()'s catch path.
+    const testOnlyRawSecretShape = Keypair.random().secret();
+    const leakedBearerToken = "tok_test_secret_9999";
+    const leakedRpcUrl = "https://rpcuser:rpcpass@rpc.example.invalid/rpc?apikey=secret99";
+
+    const deepCause = new Error(
+      `deep cause leaked ${testOnlySeedB} and ${testOnlyRawSecretShape}`,
+    );
+    deepCause.stack = `Error: deep ${testOnlySeedB} ${leakedRpcUrl}\n    at deepFrame (signing.ts:1:1)`;
+
+    const midCause = new Error(
+      `mid cause leaked ${testOnlySeedA} Bearer ${leakedBearerToken}`,
+      { cause: deepCause },
+    );
+    midCause.stack = `Error: mid ${testOnlySeedA} ${testOnlySeedB}\n    at midFrame (signing.ts:2:2)`;
+
+    const boundaryFailure = new ExternalSignerUnsupportedError(externalPk, "custody-signer");
+    Object.defineProperty(boundaryFailure, "message", {
+      value: `signing failed for ${testOnlySeedA}, ${testOnlySeedB}, ${testOnlyRawSecretShape}, Bearer ${leakedBearerToken}, ${leakedRpcUrl}`,
       configurable: true,
       writable: true,
     });
-    boundaryErr.stack = `InvalidInputError: ${testOnlySeedA}\n    at outerFrame (test.ts:2:2)`;
+    boundaryFailure.stack = `ExternalSignerUnsupportedError: ${testOnlySeedA} ${testOnlySeedB}\n    at signFrame (signing.ts:3:3)`;
+    Object.defineProperty(boundaryFailure, "cause", {
+      value: midCause,
+      configurable: true,
+      writable: true,
+    });
 
-    // Trigger via scrubSensitiveText / in-place scrubbing check through a failing derived signer + cause inspection.
-    const { scrubSensitiveText } = await import("../src/signing.js");
-    expect(scrubSensitiveText(boundaryErr.message, [testOnlySeedA, testOnlySeedB])).not.toContain(
-      testOnlySeedA,
-    );
-    expect(scrubSensitiveText(innerCause.message, [testOnlySeedA, testOnlySeedB])).not.toContain(
-      testOnlySeedB,
-    );
-    expect(scrubSensitiveText(boundaryErr.stack, [testOnlySeedA, testOnlySeedB])).not.toContain(
-      testOnlySeedA,
-    );
+    const signSpy = vi
+      .spyOn(Transaction.prototype, "sign")
+      .mockImplementationOnce(() => {
+        throw boundaryFailure;
+      });
+
+    try {
+      signTransactionInMemory({
+        network: "testnet",
+        transactionXdr: unsignedOption.transactionXdr,
+        signers: [
+          { kind: "derived", alias: "deployer", rootSeed: testOnlySeedA },
+          { kind: "derived", alias: "issuer", rootSeed: testOnlySeedB },
+        ],
+      });
+      throw new Error("Expected ExternalSignerUnsupportedError from mocked Transaction.prototype.sign");
+    } catch (error) {
+      expect(signSpy).toHaveBeenCalledTimes(1);
+      expect(error).toBeInstanceOf(ExternalSignerUnsupportedError);
+      const extErr = error as ExternalSignerUnsupportedError;
+      expect(extErr.code).toBe("EXTERNAL_SIGNER_UNSUPPORTED");
+      expect(extErr.publicKey).toBe(externalPk);
+      expect(extErr.alias).toBe("custody-signer");
+
+      const caughtWithCause = error as Error & {
+        cause?: Error & { cause?: Error };
+      };
+      const surfacedTexts = [
+        caughtWithCause.message,
+        caughtWithCause.stack ?? "",
+        caughtWithCause.cause?.message ?? "",
+        caughtWithCause.cause?.stack ?? "",
+        caughtWithCause.cause?.cause?.message ?? "",
+        caughtWithCause.cause?.cause?.stack ?? "",
+      ];
+
+      expect(caughtWithCause.cause?.message).toBeTruthy();
+      expect(caughtWithCause.cause?.cause?.message).toBeTruthy();
+
+      for (const text of surfacedTexts) {
+        expect(text).not.toContain(testOnlySeedA);
+        expect(text).not.toContain(testOnlySeedB);
+        expect(text).not.toContain(testOnlyRawSecretShape);
+        expect(text).not.toContain(leakedBearerToken);
+        expect(text).not.toContain("rpcuser:rpcpass");
+        expect(text).not.toContain("apikey=secret99");
+      }
+    }
+
+    // 4. Non-boundary runtime error inside signTransactionInMemory() wraps into
+    // typed InvalidInputError (StellarBoundaryError) with zero leaked seeds or raw cause.
+    const unexpectedErr = new Error(`unexpected crash: ${testOnlySeedA} ${testOnlySeedB}`, {
+      cause: new Error(`nested raw secret: ${testOnlySeedB}`),
+    });
+    unexpectedErr.stack = `Error: ${testOnlySeedA}\n    at crashFrame (signing.ts:4:4)`;
+
+    vi.spyOn(Transaction.prototype, "sign").mockImplementationOnce(() => {
+      throw unexpectedErr;
+    });
+
+    try {
+      signTransactionInMemory({
+        network: "testnet",
+        transactionXdr: unsignedOption.transactionXdr,
+        signers: [
+          { kind: "derived", alias: "deployer", rootSeed: testOnlySeedA },
+          { kind: "derived", alias: "issuer", rootSeed: testOnlySeedB },
+        ],
+      });
+      throw new Error("Expected InvalidInputError");
+    } catch (error) {
+      expect(error).toBeInstanceOf(InvalidInputError);
+      expect((error as InvalidInputError).code).toBe("INVALID_INPUT");
+      const errWithCause = error as Error & { cause?: unknown };
+      expect(errWithCause.message).not.toContain(testOnlySeedA);
+      expect(errWithCause.message).not.toContain(testOnlySeedB);
+      expect(errWithCause.stack ?? "").not.toContain(testOnlySeedA);
+      expect(errWithCause.stack ?? "").not.toContain(testOnlySeedB);
+      expect(errWithCause.cause).toBeUndefined();
+    }
   });
 });
