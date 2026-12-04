@@ -62,6 +62,8 @@ export interface DecodedAccountEntry {
   readonly balanceStroops: string;
   readonly sequence: string;
   readonly numSubEntries: number;
+  /** Optional `G...` Ed25519 inflation destination (`null` when unset in XDR; deprecated since CAP-0026). */
+  readonly inflationDest: string | null;
   readonly flags: number;
   readonly homeDomain: string;
   readonly thresholds: DecodedAccountThresholds;
@@ -461,6 +463,8 @@ export function decodeAccountEntryXdr(entry: xdr.AccountEntry): DecodedAccountEn
       balanceStroops: entry.balance.toString(),
       sequence: entry.seqNum.toString(),
       numSubEntries: entry.numSubEntries,
+      inflationDest:
+        entry.inflationDest === null ? null : encodePublicKeyXdr(entry.inflationDest),
       flags: entry.flags,
       homeDomain: entry.homeDomain.toString(),
       thresholds: { masterWeight, low, medium, high },

@@ -111,6 +111,7 @@ function accountEntry(accountId: string): DecodedAccountEntry {
     balanceStroops: "500000000",
     sequence: "100",
     numSubEntries: 0,
+    inflationDest: null,
     flags: 0,
     homeDomain: "",
     thresholds: { masterWeight: 1, low: 0, medium: 0, high: 0 },

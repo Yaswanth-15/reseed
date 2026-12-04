@@ -412,6 +412,7 @@ describe("packages/stellar StellarRpcClient", () => {
       balanceStroops: "50000000",
       sequence: "7",
       numSubEntries: 1,
+      inflationDest: null,
       flags: 2,
       homeDomain: "test.reseed",
       thresholds: { masterWeight: 1, low: 1, medium: 2, high: 3 },
