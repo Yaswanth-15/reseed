@@ -17,6 +17,7 @@ import {
   InvalidInputError,
   SourceAccountNotFoundError,
   UnsupportedNetworkError,
+  sanitizeErrorMessage,
 } from "./errors.js";
 import {
   assertNotMainnetPassphrase,
@@ -38,6 +39,13 @@ export const DEFAULT_BASE_FEE_STROOPS = BASE_FEE;
 
 /** Maximum total classic base fee supported by Stellar (`uint32` max in stroops). */
 export const MAX_TRANSACTION_FEE_STROOPS = 4_294_967_295;
+
+/**
+ * Maximum number of operations permitted in a single classic Stellar transaction.
+ *
+ * @see https://developers.stellar.org/docs/learn/fundamentals/transactions/operations-and-transactions
+ */
+export const MAX_OPERATIONS_PER_TRANSACTION = 100;
 
 /** Default transaction timeout precondition in seconds (`300` = 5 minutes). */
 export const DEFAULT_TRANSACTION_TIMEOUT_SECONDS = 300;
@@ -70,11 +78,10 @@ const DECIMAL_AMOUNT_PATTERN = /^\d+(?:\.\d+)?$/;
 const UNSIGNED_INTEGER_PATTERN = /^\d+$/;
 const HASH_32_HEX_PATTERN = /^[0-9a-f]{64}$/i;
 
+export type ClassicOperationType = "createAccount" | "setOptions" | "changeTrust" | "payment";
+
 export type SupportedTransactionOperationType =
-  | "createAccount"
-  | "setOptions"
-  | "changeTrust"
-  | "payment"
+  | ClassicOperationType
   | "createStellarAssetContract";
 
 /**
@@ -198,6 +205,48 @@ export interface UnsignedTransactionResult {
   readonly accountSequenceBefore: string;
   readonly transactionSequence: string;
   readonly feeStroops: string;
+  readonly timeoutSeconds: number;
+  /** Base64-encoded unsigned `TransactionEnvelope` XDR string. */
+  readonly transactionXdr: string;
+}
+
+/**
+ * Classic operation union accepted by {@link buildClassicOperationsTransaction}.
+ * Soroban operations (`createStellarAssetContract`) are excluded per Stellar's 1-op Soroban rule.
+ */
+export type ClassicOperationInput =
+  | ({ readonly kind: "createAccount" } & Omit<BuildCreateAccountTxInput, keyof BaseTransactionBuildOptions>)
+  | ({ readonly kind: "setOptions" } & Omit<BuildSetOptionsTxInput, keyof BaseTransactionBuildOptions>)
+  | ({ readonly kind: "changeTrust" } & Omit<BuildChangeTrustTxInput, keyof BaseTransactionBuildOptions>)
+  | ({ readonly kind: "payment" } & Omit<BuildPaymentTxInput, keyof BaseTransactionBuildOptions>);
+
+export interface BuildMultiOperationTxInput extends BaseTransactionBuildOptions {
+  /** Ordered list of 1..100 classic operations to include in a single unsigned transaction. */
+  readonly operations: readonly ClassicOperationInput[];
+  /**
+   * Explicit opt-in required per ADR-0007 whenever `operations` contains a `"payment"` operation.
+   * Building remains unsigned and unsubmitted.
+   */
+  readonly allowPayments?: boolean;
+}
+
+/**
+ * Clean, SDK-free DTO describing an **unsigned** and **unsubmitted** multi-operation
+ * classic Stellar transaction.
+ */
+export interface MultiOperationTransactionResult {
+  readonly signed: false;
+  readonly submitted: false;
+  readonly network: SupportedNetwork;
+  readonly networkPassphrase: string;
+  readonly sourceAccount: string;
+  readonly operationCount: number;
+  readonly operationTypes: readonly ClassicOperationType[];
+  readonly operationSources: readonly (string | null)[];
+  readonly accountSequenceBefore: string;
+  readonly transactionSequence: string;
+  readonly feeStroopsPerOperation: string;
+  readonly totalFeeStroops: string;
   readonly timeoutSeconds: number;
   /** Base64-encoded unsigned `TransactionEnvelope` XDR string. */
   readonly transactionXdr: string;
@@ -425,6 +474,48 @@ async function resolveSourceAccount(
   }
 }
 
+interface BuiltUnsignedEnvelope {
+  readonly accountSequenceBefore: string;
+  readonly transactionSequence: string;
+  readonly totalFeeStroops: string;
+  readonly transactionXdr: string;
+}
+
+function buildUnsignedEnvelope(params: {
+  passphrase: string;
+  sourceAccount: { accountId: string; sequence: string };
+  operations: readonly xdr.Operation[];
+  feeStroopsPerOperation: string;
+  timeoutSeconds: number;
+  errorLabel: string;
+}): BuiltUnsignedEnvelope {
+  const sdkAccount = new Account(params.sourceAccount.accountId, params.sourceAccount.sequence);
+  const accountSequenceBefore = sdkAccount.sequenceNumber();
+
+  try {
+    const builder = new TransactionBuilder(sdkAccount, {
+      fee: params.feeStroopsPerOperation,
+      networkPassphrase: params.passphrase,
+    });
+    for (const operation of params.operations) {
+      builder.addOperation(operation);
+    }
+    const tx = builder.setTimeout(params.timeoutSeconds).build();
+
+    return {
+      accountSequenceBefore,
+      transactionSequence: tx.sequence,
+      totalFeeStroops: tx.fee,
+      transactionXdr: tx.toXdr(),
+    };
+  } catch (error) {
+    const detail = sanitizeErrorMessage(error instanceof Error ? error.message : String(error));
+    throw new InvalidInputError(
+      `Failed to build unsigned ${params.errorLabel} transaction: ${detail}`,
+    );
+  }
+}
+
 function buildUnsignedSingleOpTransaction(params: {
   network: SupportedNetwork;
   passphrase: string;
@@ -435,40 +526,56 @@ function buildUnsignedSingleOpTransaction(params: {
   feeStroops: string;
   timeoutSeconds: number;
 }): UnsignedTransactionResult {
-  const sdkAccount = new Account(params.sourceAccount.accountId, params.sourceAccount.sequence);
-  const accountSequenceBefore = sdkAccount.sequenceNumber();
+  const envelope = buildUnsignedEnvelope({
+    passphrase: params.passphrase,
+    sourceAccount: params.sourceAccount,
+    operations: [params.operation],
+    feeStroopsPerOperation: params.feeStroops,
+    timeoutSeconds: params.timeoutSeconds,
+    errorLabel: `"${params.operationType}"`,
+  });
 
-  try {
-    const tx = new TransactionBuilder(sdkAccount, {
-      fee: params.feeStroops,
-      networkPassphrase: params.passphrase,
-    })
-      .addOperation(params.operation)
-      .setTimeout(params.timeoutSeconds)
-      .build();
+  return {
+    signed: false,
+    submitted: false,
+    network: params.network,
+    networkPassphrase: params.passphrase,
+    operationType: params.operationType,
+    sourceAccount: params.sourceAccount.accountId,
+    ...(params.operationSourceAccount !== undefined
+      ? { operationSourceAccount: params.operationSourceAccount }
+      : {}),
+    accountSequenceBefore: envelope.accountSequenceBefore,
+    transactionSequence: envelope.transactionSequence,
+    feeStroops: params.feeStroops,
+    timeoutSeconds: params.timeoutSeconds,
+    transactionXdr: envelope.transactionXdr,
+  };
+}
 
-    return {
-      signed: false,
-      submitted: false,
-      network: params.network,
-      networkPassphrase: params.passphrase,
-      operationType: params.operationType,
-      sourceAccount: params.sourceAccount.accountId,
-      ...(params.operationSourceAccount !== undefined
-        ? { operationSourceAccount: params.operationSourceAccount }
-        : {}),
-      accountSequenceBefore,
-      transactionSequence: tx.sequence,
-      feeStroops: params.feeStroops,
-      timeoutSeconds: params.timeoutSeconds,
-      transactionXdr: tx.toXdr(),
-    };
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new InvalidInputError(
-      `Failed to build unsigned "${params.operationType}" transaction: ${detail}`,
-    );
-  }
+interface PreparedOperation {
+  readonly operation: xdr.Operation;
+  readonly operationSourceAccount?: string;
+}
+
+function prepareCreateAccountOperation(
+  input: Omit<BuildCreateAccountTxInput, keyof BaseTransactionBuildOptions>,
+): PreparedOperation {
+  assertValidPublicKey(input.destination, "Destination account");
+  const startingBalance = parseStellarAmountString(input.startingBalance, {
+    allowZero: false,
+    label: "createAccount startingBalance",
+  });
+  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+  const operation = Operation.createAccount({
+    destination: input.destination,
+    startingBalance,
+    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
+  });
+  return {
+    operation,
+    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+  };
 }
 
 /**
@@ -483,27 +590,18 @@ export async function buildCreateAccountTransaction(
   const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
   const feeStroops = parseFeeStroops(input.feeStroops);
   const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
-  assertValidPublicKey(input.destination, "Destination account");
-  const startingBalance = parseStellarAmountString(input.startingBalance, {
-    allowZero: false,
-    label: "createAccount startingBalance",
-  });
-  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+  const prepared = prepareCreateAccountOperation(input);
   const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
-
-  const operation = Operation.createAccount({
-    destination: input.destination,
-    startingBalance,
-    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
-  });
 
   return buildUnsignedSingleOpTransaction({
     network,
     passphrase,
     sourceAccount: resolvedSource,
     operationType: "createAccount",
-    operation,
-    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+    operation: prepared.operation,
+    ...(prepared.operationSourceAccount !== undefined
+      ? { operationSourceAccount: prepared.operationSourceAccount }
+      : {}),
     feeStroops,
     timeoutSeconds,
   });
@@ -548,19 +646,9 @@ function buildSdkSignerOption(signer: SetOptionsSignerInput): NonNullable<Parame
   }
 }
 
-/**
- * Builds an unsigned Stellar `setOptions` transaction (account flags, thresholds,
- * master weight, home domain, inflation destination, or co-signers).
- *
- * @see https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#set-options
- */
-export async function buildSetOptionsTransaction(
-  input: BuildSetOptionsTxInput,
-): Promise<UnsignedTransactionResult> {
-  assertRuntimeObject(input, "setOptions input must be a non-null object.");
-  const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
-  const feeStroops = parseFeeStroops(input.feeStroops);
-  const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
+function prepareSetOptionsOperation(
+  input: Omit<BuildSetOptionsTxInput, keyof BaseTransactionBuildOptions>,
+): PreparedOperation {
   const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
 
   const hasAnyOption =
@@ -624,8 +712,6 @@ export async function buildSetOptionsTransaction(
   }
 
   const sdkSigner = input.signer !== undefined ? buildSdkSignerOption(input.signer) : undefined;
-  const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
-
   const operation = Operation.setOptions({
     ...(input.inflationDest !== undefined ? { inflationDest: input.inflationDest } : {}),
     ...(clearFlags !== undefined ? { clearFlags } : {}),
@@ -639,16 +725,65 @@ export async function buildSetOptionsTransaction(
     ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
   });
 
+  return {
+    operation,
+    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+  };
+}
+
+/**
+ * Builds an unsigned Stellar `setOptions` transaction (account flags, thresholds,
+ * master weight, home domain, inflation destination, or co-signers).
+ *
+ * @see https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#set-options
+ */
+export async function buildSetOptionsTransaction(
+  input: BuildSetOptionsTxInput,
+): Promise<UnsignedTransactionResult> {
+  assertRuntimeObject(input, "setOptions input must be a non-null object.");
+  const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
+  const feeStroops = parseFeeStroops(input.feeStroops);
+  const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
+  const prepared = prepareSetOptionsOperation(input);
+  const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
+
   return buildUnsignedSingleOpTransaction({
     network,
     passphrase,
     sourceAccount: resolvedSource,
     operationType: "setOptions",
-    operation,
-    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+    operation: prepared.operation,
+    ...(prepared.operationSourceAccount !== undefined
+      ? { operationSourceAccount: prepared.operationSourceAccount }
+      : {}),
     feeStroops,
     timeoutSeconds,
   });
+}
+
+function prepareChangeTrustOperation(
+  input: Omit<BuildChangeTrustTxInput, keyof BaseTransactionBuildOptions>,
+): PreparedOperation {
+  const sdkAsset = toSdkAsset(input.asset);
+  const limit =
+    input.limit !== undefined
+      ? parseStellarAmountString(input.limit, {
+          allowZero: true,
+          label: "changeTrust limit",
+        })
+      : undefined;
+  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+
+  const operation = Operation.changeTrust({
+    asset: sdkAsset,
+    ...(limit !== undefined ? { limit } : {}),
+    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
+  });
+
+  return {
+    operation,
+    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+  };
 }
 
 /**
@@ -664,33 +799,45 @@ export async function buildChangeTrustTransaction(
   const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
   const feeStroops = parseFeeStroops(input.feeStroops);
   const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
-  const sdkAsset = toSdkAsset(input.asset);
-  const limit =
-    input.limit !== undefined
-      ? parseStellarAmountString(input.limit, {
-          allowZero: true,
-          label: "changeTrust limit",
-        })
-      : undefined;
-  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+  const prepared = prepareChangeTrustOperation(input);
   const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
-
-  const operation = Operation.changeTrust({
-    asset: sdkAsset,
-    ...(limit !== undefined ? { limit } : {}),
-    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
-  });
 
   return buildUnsignedSingleOpTransaction({
     network,
     passphrase,
     sourceAccount: resolvedSource,
     operationType: "changeTrust",
-    operation,
-    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+    operation: prepared.operation,
+    ...(prepared.operationSourceAccount !== undefined
+      ? { operationSourceAccount: prepared.operationSourceAccount }
+      : {}),
     feeStroops,
     timeoutSeconds,
   });
+}
+
+function preparePaymentOperation(
+  input: Omit<BuildPaymentTxInput, keyof BaseTransactionBuildOptions>,
+): PreparedOperation {
+  assertValidPublicKey(input.destination, "Destination account");
+  const { sdkAsset } = toSdkClassicAsset(input.asset);
+  const amount = parseStellarAmountString(input.amount, {
+    allowZero: false,
+    label: "payment amount",
+  });
+  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+
+  const operation = Operation.payment({
+    destination: input.destination,
+    asset: sdkAsset,
+    amount,
+    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
+  });
+
+  return {
+    operation,
+    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+  };
 }
 
 /**
@@ -705,32 +852,129 @@ export async function buildPaymentTransaction(
   const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
   const feeStroops = parseFeeStroops(input.feeStroops);
   const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
-  assertValidPublicKey(input.destination, "Destination account");
-  const { sdkAsset } = toSdkClassicAsset(input.asset);
-  const amount = parseStellarAmountString(input.amount, {
-    allowZero: false,
-    label: "payment amount",
-  });
-  const operationSourceAccount = validateOptionalOperationSource(input.operationSource);
+  const prepared = preparePaymentOperation(input);
   const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
-
-  const operation = Operation.payment({
-    destination: input.destination,
-    asset: sdkAsset,
-    amount,
-    ...(operationSourceAccount !== undefined ? { source: operationSourceAccount } : {}),
-  });
 
   return buildUnsignedSingleOpTransaction({
     network,
     passphrase,
     sourceAccount: resolvedSource,
     operationType: "payment",
-    operation,
-    ...(operationSourceAccount !== undefined ? { operationSourceAccount } : {}),
+    operation: prepared.operation,
+    ...(prepared.operationSourceAccount !== undefined
+      ? { operationSourceAccount: prepared.operationSourceAccount }
+      : {}),
     feeStroops,
     timeoutSeconds,
   });
+}
+
+function prepareClassicOperation(op: ClassicOperationInput, index: number): {
+  kind: ClassicOperationType;
+  prepared: PreparedOperation;
+} {
+  assertRuntimeObject(op, `Operation at index ${String(index)} must be a non-null object.`);
+  switch (op.kind) {
+    case "createAccount":
+      return { kind: "createAccount", prepared: prepareCreateAccountOperation(op) };
+    case "setOptions":
+      return { kind: "setOptions", prepared: prepareSetOptionsOperation(op) };
+    case "changeTrust":
+      return { kind: "changeTrust", prepared: prepareChangeTrustOperation(op) };
+    case "payment":
+      return { kind: "payment", prepared: preparePaymentOperation(op) };
+    default:
+      throw new InvalidInputError(
+        `Operation at index ${String(index)} must have kind "createAccount", "setOptions", "changeTrust", or "payment".`,
+      );
+  }
+}
+
+/**
+ * Builds an **unsigned** and **unsubmitted** classic Stellar transaction containing
+ * 1 to {@link MAX_OPERATIONS_PER_TRANSACTION} ordered classic operations.
+ *
+ * Enforces ADR-0007 payment safety boundaries (`allowPayments: true` required when
+ * any operation has `kind: "payment"`), total `uint32` transaction fee bounds, and
+ * excludes Soroban operations (e.g. SAC deployment). Does not sign or submit.
+ *
+ * @see https://developers.stellar.org/docs/learn/fundamentals/transactions/operations-and-transactions
+ */
+export async function buildClassicOperationsTransaction(
+  input: BuildMultiOperationTxInput,
+): Promise<MultiOperationTransactionResult> {
+  assertRuntimeObject(input, "classicOperations input must be a non-null object.");
+  const { network, passphrase } = resolveValidatedNetworkPassphrase(input.network);
+  const feeStroopsPerOperation = parseFeeStroops(input.feeStroops);
+  const timeoutSeconds = parseTimeoutSeconds(input.timeoutSeconds);
+
+  if (input.allowPayments !== undefined && typeof input.allowPayments !== "boolean") {
+    throw new InvalidInputError("Transaction allowPayments must be a boolean when provided.");
+  }
+  if (!Array.isArray(input.operations)) {
+    throw new InvalidInputError("Transaction operations must be a non-empty array.");
+  }
+  const operations: readonly ClassicOperationInput[] = input.operations;
+  if (operations.length < 1 || operations.length > MAX_OPERATIONS_PER_TRANSACTION) {
+    throw new InvalidInputError(
+      `Classic transactions must contain between 1 and ${String(MAX_OPERATIONS_PER_TRANSACTION)} operations (received ${String(operations.length)}).`,
+    );
+  }
+
+  const totalFee = BigInt(feeStroopsPerOperation) * BigInt(operations.length);
+  if (totalFee > MAX_FEE_STROOPS) {
+    throw new InvalidInputError(
+      `Total transaction fee (${totalFee.toString()} stroops = ${feeStroopsPerOperation} * ${String(operations.length)}) exceeds uint32 maximum (${MAX_FEE_STROOPS.toString()}).`,
+    );
+  }
+
+  const preparedOps: xdr.Operation[] = [];
+  const operationTypes: ClassicOperationType[] = [];
+  const operationSources: (string | null)[] = [];
+  let hasPayment = false;
+
+  for (const [index, rawOp] of operations.entries()) {
+    const { kind, prepared } = prepareClassicOperation(rawOp, index);
+    if (kind === "payment") {
+      hasPayment = true;
+    }
+    operationTypes.push(kind);
+    operationSources.push(prepared.operationSourceAccount ?? null);
+    preparedOps.push(prepared.operation);
+  }
+
+  if (hasPayment && input.allowPayments !== true) {
+    throw new InvalidInputError(
+      "Multi-operation batches containing payment operations require explicit allowPayments: true (ADR-0007 D3).",
+    );
+  }
+
+  const resolvedSource = await resolveSourceAccount(network, input.sourceAccount);
+  const envelope = buildUnsignedEnvelope({
+    passphrase,
+    sourceAccount: resolvedSource,
+    operations: preparedOps,
+    feeStroopsPerOperation,
+    timeoutSeconds,
+    errorLabel: `classic multi-operation (${String(preparedOps.length)} ops)`,
+  });
+
+  return {
+    signed: false,
+    submitted: false,
+    network,
+    networkPassphrase: passphrase,
+    sourceAccount: resolvedSource.accountId,
+    operationCount: preparedOps.length,
+    operationTypes,
+    operationSources,
+    accountSequenceBefore: envelope.accountSequenceBefore,
+    transactionSequence: envelope.transactionSequence,
+    feeStroopsPerOperation,
+    totalFeeStroops: envelope.totalFeeStroops,
+    timeoutSeconds,
+    transactionXdr: envelope.transactionXdr,
+  };
 }
 
 /**

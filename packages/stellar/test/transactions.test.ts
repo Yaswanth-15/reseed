@@ -11,6 +11,7 @@ import {
   DEFAULT_BASE_FEE_STROOPS,
   DEFAULT_TRANSACTION_TIMEOUT_SECONDS,
   InvalidInputError,
+  MAX_OPERATIONS_PER_TRANSACTION,
   MAX_TRANSACTION_FEE_STROOPS,
   MAX_TRANSACTION_TIMEOUT_SECONDS,
   MainnetRefusedError,
@@ -19,12 +20,14 @@ import {
   SourceAccountNotFoundError,
   UnsupportedNetworkError,
   buildChangeTrustTransaction,
+  buildClassicOperationsTransaction,
   buildCreateAccountTransaction,
   buildDeploySacTransaction,
   buildPaymentTransaction,
   buildSetOptionsTransaction,
   deriveSacId,
   parseStellarAmountString,
+  type ClassicOperationInput,
   type IssuedAssetRef,
   type SupportedNetwork,
 } from "../src/index.js";
@@ -678,5 +681,318 @@ describe("packages/stellar classic operations & SAC deployer", () => {
     expect(parsed).toEqual(resWithOpSource);
     expect(Object.keys(resWithOpSource)).not.toContain("secret");
     expect(Object.keys(resWithOpSource)).not.toContain("keypair");
+  });
+
+  it("builds ordered unsigned multi-operation classic transactions and decodes XDR accurately", async () => {
+    // Test-only ephemeral keypairs.
+    const txSourceId = Keypair.random().publicKey();
+    const newAccountId = Keypair.random().publicKey();
+    const issuerId = Keypair.random().publicKey();
+    const inflationDestId = Keypair.random().publicKey();
+    const opSourceId = Keypair.random().publicKey();
+    const asset: IssuedAssetRef = { type: "issued", code: "USDX", issuer: issuerId };
+
+    const result = await buildClassicOperationsTransaction({
+      network: "testnet",
+      sourceAccount: { kind: "snapshot", accountId: txSourceId, sequence: "41" },
+      feeStroops: "250",
+      timeoutSeconds: 600,
+      allowPayments: true,
+      operations: [
+        {
+          kind: "createAccount",
+          destination: newAccountId,
+          startingBalance: "25.0000000",
+        },
+        {
+          kind: "setOptions",
+          inflationDest: inflationDestId,
+          homeDomain: "batch.reseed.test",
+          operationSource: opSourceId,
+        },
+        {
+          kind: "changeTrust",
+          asset,
+          limit: "5000.5",
+          operationSource: newAccountId,
+        },
+        {
+          kind: "payment",
+          destination: newAccountId,
+          asset,
+          amount: "100.0000001",
+        },
+      ],
+    });
+
+    expect(result.signed).toBe(false);
+    expect(result.submitted).toBe(false);
+    expect(result.network).toBe("testnet");
+    expect(result.networkPassphrase).toBe(Networks.TESTNET);
+    expect(result.sourceAccount).toBe(txSourceId);
+    expect(result.operationCount).toBe(4);
+    expect(result.operationTypes).toEqual([
+      "createAccount",
+      "setOptions",
+      "changeTrust",
+      "payment",
+    ]);
+    expect(result.operationSources).toEqual([null, opSourceId, newAccountId, null]);
+    expect(result.accountSequenceBefore).toBe("41");
+    expect(result.transactionSequence).toBe("42");
+    expect(result.feeStroopsPerOperation).toBe("250");
+    expect(result.totalFeeStroops).toBe("1000");
+    expect(result.timeoutSeconds).toBe(600);
+
+    const decodedTx = new Transaction(result.transactionXdr, Networks.TESTNET);
+    expect(decodedTx.signatures).toHaveLength(0);
+    expect(decodedTx.source).toBe(txSourceId);
+    expect(decodedTx.sequence).toBe("42");
+    expect(decodedTx.fee).toBe("1000");
+    expect(decodedTx.operations.map((op) => op.type)).toEqual([
+      "createAccount",
+      "setOptions",
+      "changeTrust",
+      "payment",
+    ]);
+    expect(decodedTx.operations[0]?.source).toBeUndefined();
+    expect(decodedTx.operations[1]?.source).toBe(opSourceId);
+    expect(decodedTx.operations[2]?.source).toBe(newAccountId);
+    expect(decodedTx.operations[3]?.source).toBeUndefined();
+    if (decodedTx.operations[1]?.type === "setOptions") {
+      expect(decodedTx.operations[1].inflationDest).toBe(inflationDestId);
+      expect(decodedTx.operations[1].homeDomain).toBe("batch.reseed.test");
+    }
+    if (decodedTx.operations[3]?.type === "payment") {
+      expect(decodedTx.operations[3].amount).toBe("100.0000001");
+      expect(decodedTx.operations[3].asset.getCode()).toBe("USDX");
+    }
+    expect(JSON.parse(JSON.stringify(result))).toEqual(result);
+  });
+
+  it("enforces 1-100 operation bounds, uint32 total fee limit, and ADR-0007 payment opt-in", async () => {
+    // Test-only ephemeral keypairs.
+    const sourceId = Keypair.random().publicKey();
+    const destId = Keypair.random().publicKey();
+    const snapshot = { kind: "snapshot" as const, accountId: sourceId, sequence: "10" };
+
+    // Empty operations rejected cleanly.
+    await expect(
+      buildClassicOperationsTransaction({
+        network: "quickstart",
+        sourceAccount: snapshot,
+        operations: [],
+      }),
+    ).rejects.toThrow(InvalidInputError);
+
+    // Exactly 100 operations succeeds with exact totalFeeStroops scaling.
+    const ops100: ClassicOperationInput[] = Array.from(
+      { length: MAX_OPERATIONS_PER_TRANSACTION },
+      () => ({ kind: "setOptions", homeDomain: "ok.example" }),
+    );
+    const maxOpsResult = await buildClassicOperationsTransaction({
+      network: "quickstart",
+      sourceAccount: snapshot,
+      feeStroops: "150",
+      operations: ops100,
+    });
+    expect(maxOpsResult.operationCount).toBe(100);
+    expect(maxOpsResult.feeStroopsPerOperation).toBe("150");
+    expect(maxOpsResult.totalFeeStroops).toBe("15000");
+    expect(new Transaction(maxOpsResult.transactionXdr, Networks.STANDALONE).operations).toHaveLength(
+      100,
+    );
+
+    // 101 operations rejected.
+    await expect(
+      buildClassicOperationsTransaction({
+        network: "quickstart",
+        sourceAccount: snapshot,
+        operations: [...ops100, { kind: "setOptions", homeDomain: "overflow.example" }],
+      }),
+    ).rejects.toThrow(InvalidInputError);
+
+    // Total fee exceeding uint32 (4294967295 * 2) rejected, while <= uint32 (2147483647 * 2) succeeds.
+    await expect(
+      buildClassicOperationsTransaction({
+        network: "quickstart",
+        sourceAccount: snapshot,
+        feeStroops: MAX_TRANSACTION_FEE_STROOPS,
+        operations: [
+          { kind: "setOptions", homeDomain: "a" },
+          { kind: "setOptions", homeDomain: "b" },
+        ],
+      }),
+    ).rejects.toThrow(InvalidInputError);
+
+    const maxValidTotalFeeResult = await buildClassicOperationsTransaction({
+      network: "quickstart",
+      sourceAccount: snapshot,
+      feeStroops: 2_147_483_647,
+      operations: [
+        { kind: "setOptions", homeDomain: "a" },
+        { kind: "setOptions", homeDomain: "b" },
+      ],
+    });
+    expect(maxValidTotalFeeResult.totalFeeStroops).toBe("4294967294");
+
+    // ADR-0007 D3: payment inside batch without allowPayments: true must fail BEFORE RPC call.
+    const rpcSpy = vi.fn<RpcServerAdapter["getLedgerEntries"]>(() =>
+      Promise.resolve(createAccountEntryResponse(sourceId, 5n)),
+    );
+    const rpcClient = createRpcClientWithAdapter("testnet", {
+      getHealth: () =>
+        Promise.resolve({
+          status: "healthy",
+          latestLedger: 100,
+          oldestLedger: 1,
+          ledgerRetentionWindow: 1000,
+        }),
+      getNetwork: () => Promise.resolve({ passphrase: Networks.TESTNET, protocolVersion: "23" }),
+      getLatestLedger: () => Promise.reject(new Error("Should not call getLatestLedger")),
+      getLedgerEntries: rpcSpy,
+    });
+
+    await expect(
+      buildClassicOperationsTransaction({
+        network: "testnet",
+        sourceAccount: { kind: "rpc", accountId: sourceId, rpcClient },
+        operations: [
+          { kind: "setOptions", homeDomain: "pre-check" },
+          { kind: "payment", destination: destId, asset: { type: "native" }, amount: "5" },
+        ],
+      }),
+    ).rejects.toThrow(InvalidInputError);
+    expect(rpcSpy).not.toHaveBeenCalled();
+
+    // Non-boolean allowPayments rejected explicitly.
+    await expect(
+      buildClassicOperationsTransaction({
+        network: "testnet",
+        sourceAccount: snapshot,
+        allowPayments: "yes" as unknown as boolean,
+        operations: [{ kind: "setOptions", homeDomain: "x" }],
+      }),
+    ).rejects.toThrow(InvalidInputError);
+
+    // Non-classic / Soroban / invalid op kinds rejected cleanly.
+    await expect(
+      buildClassicOperationsTransaction({
+        network: "testnet",
+        sourceAccount: snapshot,
+        operations: [
+          {
+            kind: "createStellarAssetContract",
+            asset: { type: "native" },
+          } as unknown as ClassicOperationInput,
+        ],
+      }),
+    ).rejects.toThrow(InvalidInputError);
+
+    // Bad amount precision inside multi-op batch rejected with BigInt validation.
+    await expect(
+      buildClassicOperationsTransaction({
+        network: "testnet",
+        sourceAccount: snapshot,
+        allowPayments: true,
+        operations: [
+          { kind: "payment", destination: destId, asset: { type: "native" }, amount: "1.12345678" },
+        ],
+      }),
+    ).rejects.toThrow(InvalidInputError);
+  });
+
+  it("handles RPC source loading, mainnet refusal, and secret sanitization in multi-op builder", async () => {
+    // Test-only ephemeral keypair; secret value must NEVER leak into thrown errors.
+    const testOnlyKp = Keypair.random();
+    const leakedSecretAttempt = testOnlyKp.secret();
+    const destId = Keypair.random().publicKey();
+
+    await expect(
+      buildClassicOperationsTransaction({
+        network: "mainnet" as SupportedNetwork,
+        sourceAccount: { kind: "snapshot", accountId: testOnlyKp.publicKey(), sequence: "1" },
+        operations: [{ kind: "createAccount", destination: destId, startingBalance: "10" }],
+      }),
+    ).rejects.toThrow(MainnetRefusedError);
+
+    // Passing a secret string in sourceAccount / operationSource / destination must reject & redact.
+    for (const attempt of [
+      buildClassicOperationsTransaction({
+        network: "testnet",
+        sourceAccount: { kind: "snapshot", accountId: leakedSecretAttempt, sequence: "1" },
+        operations: [{ kind: "setOptions", homeDomain: "safe" }],
+      }),
+      buildClassicOperationsTransaction({
+        network: "testnet",
+        sourceAccount: { kind: "snapshot", accountId: testOnlyKp.publicKey(), sequence: "1" },
+        operations: [{ kind: "createAccount", destination: leakedSecretAttempt, startingBalance: "10" }],
+      }),
+      buildClassicOperationsTransaction({
+        network: "testnet",
+        sourceAccount: { kind: "snapshot", accountId: testOnlyKp.publicKey(), sequence: "1" },
+        operations: [
+          { kind: "setOptions", homeDomain: "safe", operationSource: leakedSecretAttempt },
+        ],
+      }),
+    ]) {
+      try {
+        await attempt;
+        throw new Error("Expected InvalidInputError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(InvalidInputError);
+        expect((err as Error).message).not.toContain(leakedSecretAttempt);
+      }
+    }
+
+    // RPC source loading increments sequence and propagates missing-account errors.
+    const presentRpcClient = createRpcClientWithAdapter("futurenet", {
+      getHealth: () =>
+        Promise.resolve({
+          status: "healthy",
+          latestLedger: 500,
+          oldestLedger: 1,
+          ledgerRetentionWindow: 1000,
+        }),
+      getNetwork: () =>
+        Promise.resolve({ passphrase: Networks.FUTURENET, protocolVersion: "23" }),
+      getLatestLedger: () => Promise.reject(new Error("Should not call getLatestLedger")),
+      getLedgerEntries: () => Promise.resolve(createAccountEntryResponse(testOnlyKp.publicKey(), 77n)),
+    });
+
+    const rpcMultiResult = await buildClassicOperationsTransaction({
+      network: "futurenet",
+      sourceAccount: { kind: "rpc", accountId: testOnlyKp.publicKey(), rpcClient: presentRpcClient },
+      operations: [
+        { kind: "createAccount", destination: destId, startingBalance: "10" },
+        { kind: "setOptions", homeDomain: "future.reseed", operationSource: destId },
+      ],
+    });
+    expect(rpcMultiResult.accountSequenceBefore).toBe("77");
+    expect(rpcMultiResult.transactionSequence).toBe("78");
+    expect(rpcMultiResult.signed).toBe(false);
+    expect(rpcMultiResult.submitted).toBe(false);
+
+    const missingRpcClient = createRpcClientWithAdapter("futurenet", {
+      getHealth: () =>
+        Promise.resolve({
+          status: "healthy",
+          latestLedger: 500,
+          oldestLedger: 1,
+          ledgerRetentionWindow: 1000,
+        }),
+      getNetwork: () =>
+        Promise.resolve({ passphrase: Networks.FUTURENET, protocolVersion: "23" }),
+      getLatestLedger: () => Promise.reject(new Error("Should not call getLatestLedger")),
+      getLedgerEntries: () => Promise.resolve({ latestLedger: 500, entries: [] }),
+    });
+
+    await expect(
+      buildClassicOperationsTransaction({
+        network: "futurenet",
+        sourceAccount: { kind: "rpc", accountId: testOnlyKp.publicKey(), rpcClient: missingRpcClient },
+        operations: [{ kind: "setOptions", homeDomain: "missing" }],
+      }),
+    ).rejects.toThrow(SourceAccountNotFoundError);
   });
 });

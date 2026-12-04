@@ -495,6 +495,7 @@ describe("packages/stellar XDR LedgerEntryData decoders", () => {
       balanceStroops: "1000000000",
       sequence: "42",
       numSubEntries: 3,
+      inflationDest: null,
       flags: 1,
       homeDomain: "reseed.example",
       thresholds: {
@@ -513,6 +514,27 @@ describe("packages/stellar XDR LedgerEntryData decoders", () => {
 
     expect(decodeAccountEntryBase64(accountEntryB64)).toEqual(expected);
     expect(decodeLedgerEntryDataBase64(accountEntryB64)).toEqual(expected);
+
+    // Explicitly verify non-null inflationDest decoding as G... StrKey (while null stays null).
+    const inflationDestKp = Keypair.random();
+    const withInflationB64 = xdr.LedgerEntryData.account(
+      new xdr.AccountEntry({
+        accountId: accountKp.xdrPublicKey(),
+        balance: 500000000n,
+        seqNum: 43n,
+        numSubEntries: 0,
+        inflationDest: inflationDestKp.xdrPublicKey(),
+        flags: 0,
+        homeDomain: "",
+        thresholds: Buffer.from([1, 0, 0, 0]),
+        signers: [],
+        ext: xdr.AccountEntryExt.v0(),
+      }),
+    ).toXdr("base64");
+
+    const decodedWithInflation = decodeAccountEntryBase64(withInflationB64);
+    expect(decodedWithInflation.inflationDest).toBe(inflationDestKp.publicKey());
+    expect(decodeLedgerEntryDataBase64(withInflationB64)).toEqual(decodedWithInflation);
   });
 
   it("decodes TrustLineEntry for alphanum4, alphanum12, and native assets", () => {

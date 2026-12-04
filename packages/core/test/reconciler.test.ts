@@ -158,6 +158,7 @@ describe("packages/core Ledger-as-Truth reconciler", () => {
           balanceStroops: "99000000000",
           sequence: "100",
           numSubEntries: 1,
+          inflationDest: null,
           flags: 0,
           homeDomain: "",
           thresholds: { masterWeight: 1, low: 0, medium: 0, high: 0 },
@@ -172,6 +173,7 @@ describe("packages/core Ledger-as-Truth reconciler", () => {
           balanceStroops: "240000000",
           sequence: "200",
           numSubEntries: 4,
+          inflationDest: null,
           flags: STELLAR_ACCOUNT_FLAGS.required | STELLAR_ACCOUNT_FLAGS.revocable,
           homeDomain: "reseed.example",
           thresholds: { masterWeight: 10, low: 1, medium: 5, high: 8 },
@@ -191,6 +193,7 @@ describe("packages/core Ledger-as-Truth reconciler", () => {
           balanceStroops: "50000000",
           sequence: "50",
           numSubEntries: 0,
+          inflationDest: null,
           flags: 0,
           homeDomain: "",
           thresholds: { masterWeight: 1, low: 0, medium: 0, high: 0 },
@@ -315,6 +318,7 @@ describe("packages/core Ledger-as-Truth reconciler", () => {
       balanceStroops: "250000000",
       sequence: "1",
       numSubEntries: 0,
+      inflationDest: null,
       flags: 0, // drifted: missing required
       homeDomain: "wrong.example", // drifted
       thresholds: { masterWeight: 1, low: 0, medium: 0, high: 1 }, // drifted high threshold
@@ -326,6 +330,7 @@ describe("packages/core Ledger-as-Truth reconciler", () => {
       balanceStroops: "200000000", // 20 XLM (>= 10 XLM, so native payment -> unknown)
       sequence: "5",
       numSubEntries: 1,
+      inflationDest: null,
       flags: 0,
       homeDomain: "",
       thresholds: { masterWeight: 1, low: 0, medium: 0, high: 0 },
@@ -481,6 +486,7 @@ describe("packages/core Ledger-as-Truth reconciler", () => {
             balanceStroops: "100000000",
             sequence: "10",
             numSubEntries: 0,
+            inflationDest: null,
             flags: 0,
             homeDomain: "ok.example",
             thresholds: { masterWeight: 1, low: 0, medium: 0, high: 0 },
