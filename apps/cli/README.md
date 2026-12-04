@@ -30,7 +30,7 @@ Reconciles desired manifest resources against live Stellar RPC ledger state (`ge
 
 - Handles RPC failures and missing `env` seeds conservatively (`unknown`, never `missing`).
 - Classifies manifest `payments[]` conservatively as `unknown` (`PAYMENT_UNVERIFIABLE`), exiting non-zero until verified transaction-history or idempotency support exists.
-- Never overwrites `--write-checkpoint` when a network reset conflict or suspected reset is detected.
+- Never overwrites `--write-checkpoint` when a network reset conflict, inconclusive reset check, incomplete RPC observation, or unknown reconciliation state occurs. Writes checkpoints atomically via temporary file + rename.
 
 ```bash
 reseed verify manifest.json --rpc-url http://localhost:8000/rpc --checkpoint baseline.json --write-checkpoint baseline.json --json
@@ -39,9 +39,9 @@ reseed verify manifest.json --rpc-url http://localhost:8000/rpc --checkpoint bas
 ### `reseed seed <manifest.json>`
 
 1. Validates, resolves, plans, and reconciles ledger state (aborting cleanly on reset signals or RPC/seed failures).
-2. Builds unsigned, unsubmitted Base64 `TransactionEnvelope` XDRs (`signed: false`, `submitted: false`) via `@reseed/stellar` for pending non-Friendbot operations (`createAccount`, `setOptions`, `changeTrust`, `deploySac`).
-3. With `--dry-run`, exits `0` without calling Friendbot or writing files.
-4. Without `--dry-run`, funds missing Friendbot accounts (`FriendbotClient` with Quickstart 502/503 warmup retry) and verifies existence via RPC `getAccountEntry`. If non-Friendbot on-chain transactions remain pending, exits with code `7` (`UNSUPPORTED_EXECUTION`) because signing and RPC `sendTransaction`/`pollTransaction` remain excluded from Phase 1 `@reseed/stellar`.
+2. Builds unsigned, unsubmitted Base64 `TransactionEnvelope` XDRs (`signed: false`, `submitted: false`) via `@reseed/stellar` for pending non-Friendbot operations (`createAccount`, `setOptions`, `changeTrust`, `deploySac`), distinguishing legitimate precursor-pending deferrals from explicit builder failures (`UNSIGNED_TX_BUILD_FAILED`).
+3. With `--dry-run`, exits `0` only when no blocking unresolved/unknown states, reset signals, RPC/seed errors, or builder failures exist (without calling Friendbot or writing files).
+4. Without `--dry-run`, funds missing Friendbot accounts (`FriendbotClient` with Quickstart 502/503 warmup retry) and verifies both the Friendbot response and returned on-ledger `AccountEntry.accountId` match the requested public key via RPC `getAccountEntry`. If non-Friendbot on-chain transactions remain pending, exits with code `7` (`UNSUPPORTED_EXECUTION`) because signing and RPC `sendTransaction`/`pollTransaction` remain excluded from Phase 1 `@reseed/stellar`.
 
 ```bash
 reseed seed manifest.json --dry-run --json

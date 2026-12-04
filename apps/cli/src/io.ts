@@ -1,4 +1,6 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { lstat, open, readFile, rename, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import type { LedgerCheckpoint } from "@reseed/core";
 import {
   MainnetRefusedError,
@@ -233,9 +235,48 @@ export async function writeCheckpointJsonFile(
       : {}),
   };
 
+  const destDir = dirname(filePath);
+  const tmpPath = join(
+    destDir,
+    `.${basename(filePath)}.tmp-${String(process.pid)}-${randomBytes(8).toString("hex")}`,
+  );
+  const serialized = `${JSON.stringify(safePayload, null, 2)}\n`;
+
   try {
-    await writeFile(filePath, `${JSON.stringify(safePayload, null, 2)}\n`, "utf8");
+    try {
+      const existingStat = await lstat(filePath);
+      if (existingStat.isDirectory() || existingStat.isSymbolicLink()) {
+        throw new CliOperationError(
+          CLI_EXIT_CODES.RPC_OR_IO_ERROR,
+          "CHECKPOINT_WRITE_FAILED",
+          `Checkpoint destination "${filePath}" must be a regular file, not a directory or symlink.`,
+        );
+      }
+    } catch (statErr) {
+      if (
+        !(
+          statErr instanceof Error &&
+          "code" in statErr &&
+          (statErr as { code?: unknown }).code === "ENOENT"
+        )
+      ) {
+        throw statErr;
+      }
+    }
+
+    const handle = await open(tmpPath, "wx", 0o600);
+    try {
+      await handle.writeFile(serialized, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tmpPath, filePath);
   } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    if (err instanceof CliOperationError) {
+      throw err;
+    }
     const detail = err instanceof Error ? err.message : "Unable to write checkpoint file.";
     throw new CliOperationError(
       CLI_EXIT_CODES.RPC_OR_IO_ERROR,

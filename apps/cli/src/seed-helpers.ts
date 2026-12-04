@@ -6,7 +6,13 @@ import type {
   ResetDetectionResult,
 } from "@reseed/core";
 import {
+  InvalidInputError,
+  MainnetRefusedError,
+  NetworkMismatchError,
+  RpcRequestError,
   STELLAR_ACCOUNT_FLAGS,
+  SourceAccountNotFoundError,
+  UnsupportedNetworkError,
   buildChangeTrustTransaction,
   buildCreateAccountTransaction,
   buildDeploySacTransaction,
@@ -20,11 +26,14 @@ import {
   type UnsignedTransactionResult,
 } from "@reseed/stellar";
 
+export type UnsignedBuildErrorCode = "VALIDATION_ERROR" | "RPC_ERROR" | "BUILDER_ERROR";
+
 export interface BuiltUnsignedStepOutput {
   readonly stepId: string;
   readonly path: string;
   readonly actionKind: "create" | "update" | "establishTrustline" | "deploySac";
-  readonly status: "built" | "deferred";
+  readonly status: "built" | "deferred" | "failed";
+  readonly errorCode?: UnsignedBuildErrorCode;
   readonly reason?: string;
   readonly transactions: readonly UnsignedTransactionResult[];
 }
@@ -131,6 +140,16 @@ export async function buildPendingUnsignedTransactions(
   addresses: ReadonlyMap<string, string>,
 ): Promise<readonly BuiltUnsignedStepOutput[]> {
   const results: BuiltUnsignedStepOutput[] = [];
+  const stepById = new Map(report.steps.map((s) => [s.step.id, s]));
+
+  const hasPendingPrecursorAccount = (alias: string): boolean => {
+    const acctStep = stepById.get(`account:${alias}`);
+    return (
+      acctStep !== undefined &&
+      acctStep.status === "missing" &&
+      (acctStep.action.kind === "fund" || acctStep.action.kind === "create")
+    );
+  };
 
   for (const reconciled of report.steps) {
     const { step, action } = reconciled;
@@ -143,8 +162,11 @@ export async function buildPendingUnsignedTransactions(
       continue;
     }
 
+    let precursorAlias: string | undefined;
+
     try {
       if (step.kind === "account" && step.account.funding?.method === "createAccount") {
+        precursorAlias = step.account.funding.from;
         const sourceId = addresses.get(step.account.funding.from);
         const destId = addresses.get(step.account.alias);
         if (sourceId === undefined || destId === undefined) {
@@ -152,7 +174,8 @@ export async function buildPendingUnsignedTransactions(
             stepId: step.id,
             path: step.path,
             actionKind: "create",
-            status: "deferred",
+            status: "failed",
+            errorCode: "BUILDER_ERROR",
             reason: "Funder or destination account address unavailable.",
             transactions: [],
           });
@@ -175,13 +198,15 @@ export async function buildPendingUnsignedTransactions(
       }
 
       if (step.kind === "accountOptions") {
+        precursorAlias = step.accountAlias;
         const accountId = addresses.get(step.accountAlias);
         if (accountId === undefined) {
           results.push({
             stepId: step.id,
             path: step.path,
             actionKind: "update",
-            status: "deferred",
+            status: "failed",
+            errorCode: "BUILDER_ERROR",
             reason: "Account address unavailable.",
             transactions: [],
           });
@@ -195,7 +220,8 @@ export async function buildPendingUnsignedTransactions(
             stepId: step.id,
             path: step.path,
             actionKind: "update",
-            status: "deferred",
+            status: "failed",
+            errorCode: "BUILDER_ERROR",
             reason: `Inflation destination account "${opts.inflationDest}" address unavailable.`,
             transactions: [],
           });
@@ -259,6 +285,7 @@ export async function buildPendingUnsignedTransactions(
       }
 
       if (step.kind === "trustline") {
+        precursorAlias = step.trustline.account;
         const holderId = addresses.get(step.trustline.account);
         const issuerId = addresses.get(step.trustline.resolvedAsset.issuer);
         if (holderId === undefined || issuerId === undefined) {
@@ -266,7 +293,8 @@ export async function buildPendingUnsignedTransactions(
             stepId: step.id,
             path: step.path,
             actionKind: "establishTrustline",
-            status: "deferred",
+            status: "failed",
+            errorCode: "BUILDER_ERROR",
             reason: "Holder or issuer address unavailable.",
             transactions: [],
           });
@@ -295,6 +323,7 @@ export async function buildPendingUnsignedTransactions(
 
       if (step.kind === "sac") {
         const sourceAlias = step.sac.source ?? plan.manifest.accounts[0]?.alias;
+        precursorAlias = sourceAlias;
         const sourceId = sourceAlias !== undefined ? addresses.get(sourceAlias) : undefined;
         let assetRef: ClassicAssetRef | undefined;
         if (step.sac.resolvedAsset.kind === "native") {
@@ -314,7 +343,8 @@ export async function buildPendingUnsignedTransactions(
             stepId: step.id,
             path: step.path,
             actionKind: "deploySac",
-            status: "deferred",
+            status: "failed",
+            errorCode: "BUILDER_ERROR",
             reason: "SAC deployer source account or asset issuer address unavailable.",
             transactions: [],
           });
@@ -334,12 +364,41 @@ export async function buildPendingUnsignedTransactions(
         });
       }
     } catch (err) {
+      if (err instanceof MainnetRefusedError) {
+        throw err;
+      }
       const detail = err instanceof Error ? err.message : "Unable to build unsigned transaction.";
+      if (
+        err instanceof SourceAccountNotFoundError &&
+        precursorAlias !== undefined &&
+        hasPendingPrecursorAccount(precursorAlias)
+      ) {
+        results.push({
+          stepId: step.id,
+          path: step.path,
+          actionKind: action.kind,
+          status: "deferred",
+          reason: `Deferred until precursor account "${precursorAlias}" is created/funded on ledger.`,
+          transactions: [],
+        });
+        continue;
+      }
+
+      const errorCode: UnsignedBuildErrorCode =
+        err instanceof InvalidInputError || err instanceof UnsupportedNetworkError
+          ? "VALIDATION_ERROR"
+          : err instanceof RpcRequestError ||
+              err instanceof NetworkMismatchError ||
+              err instanceof SourceAccountNotFoundError
+            ? "RPC_ERROR"
+            : "BUILDER_ERROR";
+
       results.push({
         stepId: step.id,
         path: step.path,
         actionKind: action.kind,
-        status: "deferred",
+        status: "failed",
+        errorCode,
         reason: detail,
         transactions: [],
       });

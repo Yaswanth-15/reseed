@@ -461,23 +461,37 @@ export async function runCli(
         exitCode = CLI_EXIT_CODES.SUCCESS;
       }
 
-      let checkpointWrittenTo: string | undefined;
-      if (
-        parsed.writeCheckpointPath !== undefined &&
-        report.currentCheckpoint !== undefined &&
-        !isResetBlockingStatus(report.resetDetection)
-      ) {
-        await writeCheckpointJsonFile(parsed.writeCheckpointPath, report.currentCheckpoint);
-        checkpointWrittenTo = parsed.writeCheckpointPath;
-      }
-
-      const allDiagnostics = [
+      const allDiagnostics: CliStructuredDiagnostic[] = [
         ...toStructuredDiagnostics(report.diagnostics),
         ...missingEnvDiagnostic,
         ...(report.resetDetection !== undefined
           ? toStructuredDiagnostics(report.resetDetection.diagnostics)
           : []),
       ];
+
+      let checkpointWrittenTo: string | undefined;
+      if (parsed.writeCheckpointPath !== undefined) {
+        const currentCheckpoint = report.currentCheckpoint;
+        if (
+          currentCheckpoint !== undefined &&
+          !isResetBlockingStatus(report.resetDetection) &&
+          !hasRpcOrSeedError(report) &&
+          missingEnvVar === undefined &&
+          report.summary.unknown === 0 &&
+          report.resetDetection?.status !== "inconclusive"
+        ) {
+          await writeCheckpointJsonFile(parsed.writeCheckpointPath, currentCheckpoint);
+          checkpointWrittenTo = parsed.writeCheckpointPath;
+        } else {
+          allDiagnostics.push({
+            severity: "warning",
+            phase: "cli",
+            code: "CHECKPOINT_WRITE_SKIPPED",
+            message:
+              "Skipped writing checkpoint because RPC observations, reconciliation state, or reset verification was incomplete or unknown.",
+          });
+        }
+      }
 
       const payload = {
         ok: exitCode === CLI_EXIT_CODES.SUCCESS,
@@ -629,10 +643,41 @@ export async function runCli(
             });
             continue;
           }
+          let fbRes: FriendbotFundingResult;
           try {
-            const fbRes = await friendbotClient.fundAccount(targetPk);
+            fbRes = await friendbotClient.fundAccount(targetPk);
+          } catch (err) {
+            friendbotFailure = true;
+            const detail =
+              err instanceof Error ? err.message : "Friendbot funding request failed.";
+            friendbotExecutions.push({
+              stepId: fundStep.step.id,
+              alias,
+              status: "failed",
+              error: sanitizeCliText(detail, capturedRootSeed),
+            });
+            continue;
+          }
+
+          if (fbRes.accountId !== targetPk) {
+            friendbotFailure = true;
+            friendbotExecutions.push({
+              stepId: fundStep.step.id,
+              alias,
+              status: "failed",
+              endpointUrl: fbRes.endpointUrl,
+              attempts: fbRes.attempts,
+              ...(fbRes.transactionHash !== undefined
+                ? { transactionHash: fbRes.transactionHash }
+                : {}),
+              error: "Friendbot response accountId did not match requested public key.",
+            });
+            continue;
+          }
+
+          try {
             const verifiedEntry = await rpcClient.getAccountEntry(targetPk);
-            if (verifiedEntry === null) {
+            if (verifiedEntry === null || verifiedEntry.accountId !== targetPk) {
               friendbotFailure = true;
               friendbotExecutions.push({
                 stepId: fundStep.step.id,
@@ -643,7 +688,10 @@ export async function runCli(
                 ...(fbRes.transactionHash !== undefined
                   ? { transactionHash: fbRes.transactionHash }
                   : {}),
-                error: "Friendbot returned success, but account was not yet observed on ledger.",
+                error:
+                  verifiedEntry === null
+                    ? "Friendbot returned success, but account was not yet observed on ledger."
+                    : "Observed ledger accountId did not match requested public key.",
               });
             } else {
               friendbotExecutions.push({
@@ -657,15 +705,22 @@ export async function runCli(
                   : {}),
               });
             }
-          } catch (err) {
+          } catch (verifyErr) {
             friendbotFailure = true;
             const detail =
-              err instanceof Error ? err.message : "Friendbot funding request failed.";
+              verifyErr instanceof Error
+                ? verifyErr.message
+                : "RPC verification failed after Friendbot funding.";
             friendbotExecutions.push({
               stepId: fundStep.step.id,
               alias,
-              status: "failed",
-              error: sanitizeCliText(detail, capturedRootSeed),
+              status: "funded_unverified",
+              endpointUrl: fbRes.endpointUrl,
+              attempts: fbRes.attempts,
+              ...(fbRes.transactionHash !== undefined
+                ? { transactionHash: fbRes.transactionHash }
+                : {}),
+              error: `Friendbot accepted request, but RPC verification failed: ${sanitizeCliText(detail, capturedRootSeed)}`,
             });
           }
         }
@@ -686,19 +741,49 @@ export async function runCli(
         s.action.kind === "deploySac",
     ).length;
 
+    const failedUnsignedBuilds = unsignedTransactions.filter((u) => u.status === "failed");
+    const blockingUnresolvedSteps = remainingReport.steps.filter(
+      (s) =>
+        s.status === "unknown" ||
+        (s.step.kind !== "asset" &&
+          (s.status === "missing" || s.status === "drifted") &&
+          s.action.kind === "none"),
+    );
+
     const allDiagnostics: CliStructuredDiagnostic[] = [
       ...toStructuredDiagnostics(remainingReport.diagnostics),
       ...missingEnvDiagnostic,
       ...(remainingReport.resetDetection !== undefined
         ? toStructuredDiagnostics(remainingReport.resetDetection.diagnostics)
         : []),
+      ...failedUnsignedBuilds.map((f) => ({
+        severity: "error",
+        phase: "cli",
+        code: "UNSIGNED_TX_BUILD_FAILED",
+        path: f.path,
+        message: `Unsigned transaction builder failed for "${f.stepId}": ${f.reason ?? "Unknown error"}`,
+      })),
     ];
 
     let exitCode: CliExitCode;
-    if (parsed.dryRun) {
-      exitCode = CLI_EXIT_CODES.SUCCESS;
+    if (isResetBlockingStatus(remainingReport.resetDetection)) {
+      exitCode = CLI_EXIT_CODES.RESET_DETECTED;
     } else if (friendbotFailure || hasRpcOrSeedError(remainingReport)) {
       exitCode = CLI_EXIT_CODES.RPC_OR_IO_ERROR;
+    } else if (failedUnsignedBuilds.length > 0) {
+      exitCode = failedUnsignedBuilds.some((f) => f.errorCode === "VALIDATION_ERROR")
+        ? CLI_EXIT_CODES.VALIDATION_ERROR
+        : CLI_EXIT_CODES.RPC_OR_IO_ERROR;
+    } else if (blockingUnresolvedSteps.length > 0) {
+      exitCode = CLI_EXIT_CODES.RECONCILIATION_MISMATCH;
+      allDiagnostics.push({
+        severity: "error",
+        phase: "cli",
+        code: "BLOCKING_UNRESOLVED_RESOURCES",
+        message: `${String(blockingUnresolvedSteps.length)} resource(s) are unknown or unactionable (missing/drifted with action=none) and cannot be resolved safely.`,
+      });
+    } else if (parsed.dryRun) {
+      exitCode = CLI_EXIT_CODES.SUCCESS;
     } else if (nonFriendbotPendingCount > 0) {
       exitCode = CLI_EXIT_CODES.UNSUPPORTED_EXECUTION;
       allDiagnostics.push({
@@ -722,7 +807,8 @@ export async function runCli(
       !parsed.dryRun &&
       exitCode === CLI_EXIT_CODES.SUCCESS &&
       parsed.writeCheckpointPath !== undefined &&
-      remainingReport.currentCheckpoint !== undefined
+      remainingReport.currentCheckpoint !== undefined &&
+      remainingReport.resetDetection?.status !== "inconclusive"
     ) {
       await writeCheckpointJsonFile(
         parsed.writeCheckpointPath,

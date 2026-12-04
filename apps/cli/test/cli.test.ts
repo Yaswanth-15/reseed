@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
+  RpcRequestError,
   deriveAccountPublicKey,
   deriveSacId,
   getExpectedPassphrase,
@@ -11,7 +12,12 @@ import {
   type FriendbotFundingResult,
 } from "@reseed/stellar";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CLI_EXIT_CODES, runCli, type CliRpcClient } from "../src/index.js";
+import {
+  CLI_EXIT_CODES,
+  runCli,
+  writeCheckpointJsonFile,
+  type CliRpcClient,
+} from "../src/index.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -601,5 +607,299 @@ describe("@reseed/cli commands, exit codes, and security", () => {
     expect(parsed.ok).toBe(true);
     expect(parsed.command).toBe("validate");
     expect(parsed.network).toBe("quickstart");
+  });
+
+  it("seed --dry-run rejects blocking unresolved/unknown states instead of returning success", async () => {
+    const dir = await makeTempDir();
+    const unseededExternalPath = join(dir, "unfunded-ext.json");
+    const paymentManifestPath = join(dir, "payment-dry.json");
+    const pkA = getTestnetPk("ext-a");
+    const pkB = getTestnetPk("ext-b");
+
+    await writeFile(
+      unseededExternalPath,
+      JSON.stringify({
+        version: 1,
+        network: "testnet",
+        accounts: [{ alias: "ext-a", source: "external", publicKey: pkA }],
+      }),
+    );
+    await writeFile(
+      paymentManifestPath,
+      JSON.stringify({
+        version: 1,
+        network: "testnet",
+        accounts: [
+          { alias: "ext-a", source: "external", publicKey: pkA },
+          { alias: "ext-b", source: "external", publicKey: pkB },
+        ],
+        payments: [{ from: "ext-a", to: "ext-b", asset: "native", amount: "10" }],
+      }),
+    );
+
+    // 1. Missing external account with no funding -> RECONCILIATION_MISMATCH (5) even in --dry-run
+    const extCap = captureIo();
+    expect(
+      await runCli(["seed", unseededExternalPath, "--dry-run", "--json"], extCap.io, {
+        createRpcClient: () => createFakeRpc({ getAccountEntry: () => Promise.resolve(null) }),
+      }),
+    ).toBe(CLI_EXIT_CODES.RECONCILIATION_MISMATCH);
+    const extParsed = JSON.parse(extCap.stdoutLines.join("\n")) as {
+      ok: boolean;
+      summary: { missing: number };
+      diagnostics: { code: string }[];
+    };
+    expect(extParsed.ok).toBe(false);
+    expect(extParsed.summary.missing).toBe(1);
+    expect(
+      extParsed.diagnostics.some((d) => d.code === "BLOCKING_UNRESOLVED_RESOURCES"),
+    ).toBe(true);
+
+    // 2. Unverifiable payments (unknown) -> RECONCILIATION_MISMATCH (5) even in --dry-run
+    const payCap = captureIo();
+    expect(
+      await runCli(["seed", paymentManifestPath, "--dry-run", "--json"], payCap.io, {
+        createRpcClient: () =>
+          createFakeRpc({ getAccountEntry: (id) => Promise.resolve(accountEntry(id)) }),
+      }),
+    ).toBe(CLI_EXIT_CODES.RECONCILIATION_MISMATCH);
+    const payParsed = JSON.parse(payCap.stdoutLines.join("\n")) as {
+      ok: boolean;
+      summary: { unknown: number };
+    };
+    expect(payParsed.ok).toBe(false);
+    expect(payParsed.summary.unknown).toBe(1);
+  });
+
+  it("writes checkpoints atomically without leftover temp files and refuses directory destinations", async () => {
+    const dir = await makeTempDir();
+    const cpPath = join(dir, "checkpoint.json");
+    const subDirPath = join(dir, "dir-dest");
+    await mkdir(subDirPath);
+
+    await writeCheckpointJsonFile(cpPath, {
+      network: "testnet",
+      networkPassphrase: TESTNET_PASSPHRASE,
+      ledgerSequence: 100,
+      ledgerId: "hash-100",
+    });
+    await writeCheckpointJsonFile(cpPath, {
+      network: "testnet",
+      networkPassphrase: TESTNET_PASSPHRASE,
+      ledgerSequence: 200,
+      ledgerId: "hash-200",
+    });
+
+    const entries = await readdir(dir);
+    expect(entries.filter((name) => name.includes(".tmp-"))).toEqual([]);
+    const finalCp = JSON.parse(await readFile(cpPath, "utf8")) as { ledgerSequence: number };
+    expect(finalCp.ledgerSequence).toBe(200);
+
+    await expect(
+      writeCheckpointJsonFile(subDirPath, {
+        network: "testnet",
+        networkPassphrase: TESTNET_PASSPHRASE,
+        ledgerSequence: 300,
+        ledgerId: "hash-300",
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("verifies Friendbot response accountId and post-funding RPC accountId strictly", async () => {
+    const dir = await makeTempDir();
+    const manifestPath = join(dir, "fb-verify.json");
+    const deployerPk = getTestnetPk("deployer");
+    const wrongPk = getTestnetPk("wrong-account");
+
+    await writeFile(
+      manifestPath,
+      JSON.stringify({
+        version: 1,
+        network: "testnet",
+        seed: { mode: "env", envVar: "RESEED_TEST_SEED", testOnly: true },
+        accounts: [{ alias: "deployer", source: "derived", funding: { method: "friendbot" } }],
+      }),
+    );
+
+    // 1. Mismatched Friendbot response accountId -> RPC_OR_IO_ERROR (4)
+    const fbMismatchCap = captureIo();
+    expect(
+      await runCli(["seed", manifestPath, "--json"], fbMismatchCap.io, {
+        env: { RESEED_TEST_SEED: TEST_ONLY_ROOT_SEED },
+        createRpcClient: () => createFakeRpc(),
+        createFriendbotClient: () => ({
+          fundAccount: () =>
+            Promise.resolve({
+              status: "funded",
+              network: "testnet",
+              accountId: wrongPk,
+              endpointUrl: "https://friendbot.stellar.org/",
+              attempts: 1,
+              accountVerifiedOnLedger: false,
+            }),
+        }),
+      }),
+    ).toBe(CLI_EXIT_CODES.RPC_OR_IO_ERROR);
+
+    // 2. RPC getAccountEntry returns mismatched accountId after Friendbot -> funded_unverified + exit 4
+    const rpcMismatchCap = captureIo();
+    expect(
+      await runCli(["seed", manifestPath, "--json"], rpcMismatchCap.io, {
+        env: { RESEED_TEST_SEED: TEST_ONLY_ROOT_SEED },
+        createRpcClient: () => {
+          let calls = 0;
+          return createFakeRpc({
+            getAccountEntry: () => {
+              calls++;
+              return Promise.resolve(calls === 1 ? null : accountEntry(wrongPk));
+            },
+          });
+        },
+        createFriendbotClient: () => ({
+          fundAccount: () =>
+            Promise.resolve({
+              status: "funded",
+              network: "testnet",
+              accountId: deployerPk,
+              endpointUrl: "https://friendbot.stellar.org/",
+              attempts: 1,
+              accountVerifiedOnLedger: false,
+            }),
+        }),
+      }),
+    ).toBe(CLI_EXIT_CODES.RPC_OR_IO_ERROR);
+    expect(rpcMismatchCap.stdoutLines.join("\n")).toContain("funded_unverified");
+
+    // 3. RPC getAccountEntry throws during post-Friendbot check -> funded_unverified + exit 4
+    const rpcVerifyErrCap = captureIo();
+    expect(
+      await runCli(["seed", manifestPath, "--json"], rpcVerifyErrCap.io, {
+        env: { RESEED_TEST_SEED: TEST_ONLY_ROOT_SEED },
+        createRpcClient: () => {
+          let calls = 0;
+          return createFakeRpc({
+            getAccountEntry: () => {
+              calls++;
+              if (calls === 1) return Promise.resolve(null);
+              return Promise.reject(new Error(`RPC error ${TEST_ONLY_FAKE_SECRET}`));
+            },
+          });
+        },
+        createFriendbotClient: () => ({
+          fundAccount: () =>
+            Promise.resolve({
+              status: "funded",
+              network: "testnet",
+              accountId: deployerPk,
+              endpointUrl: "https://friendbot.stellar.org/",
+              attempts: 1,
+              accountVerifiedOnLedger: false,
+            }),
+        }),
+      }),
+    ).toBe(CLI_EXIT_CODES.RPC_OR_IO_ERROR);
+    const verifyErrOut = rpcVerifyErrCap.stdoutLines.join("\n");
+    expect(verifyErrOut).toContain("funded_unverified");
+    expect(verifyErrOut).not.toContain(TEST_ONLY_FAKE_SECRET);
+  });
+
+  it("distinguishes precursor deferrals from unsigned builder failures and exits non-zero on failures", async () => {
+    const dir = await makeTempDir();
+    const manifestPath = join(dir, "builder-fail.json");
+    const pkA = getTestnetPk("deployer");
+
+    await writeFile(
+      manifestPath,
+      JSON.stringify({
+        version: 1,
+        network: "testnet",
+        accounts: [{ alias: "deployer", source: "external", publicKey: pkA }],
+        sacs: [{ asset: "native", source: "deployer" }],
+      }),
+    );
+
+    const failCap = captureIo();
+    expect(
+      await runCli(["seed", manifestPath, "--dry-run", "--json"], failCap.io, {
+        createRpcClient: () =>
+          createFakeRpc({
+            getAccountEntry: (id) => Promise.resolve(id === pkA ? accountEntry(pkA) : null),
+            getAccountSummary: () =>
+              Promise.reject(new RpcRequestError("getAccountSummary", "timeout reading sequence")),
+          }),
+      }),
+    ).toBe(CLI_EXIT_CODES.RPC_OR_IO_ERROR);
+
+    const failOut = JSON.parse(failCap.stdoutLines.join("\n")) as {
+      ok: boolean;
+      unsignedTransactions: { status: string; errorCode?: string }[];
+      diagnostics: { code: string }[];
+    };
+    expect(failOut.ok).toBe(false);
+    expect(failOut.unsignedTransactions[0]?.status).toBe("failed");
+    expect(failOut.unsignedTransactions[0]?.errorCode).toBe("RPC_ERROR");
+    expect(failOut.diagnostics.some((d) => d.code === "UNSIGNED_TX_BUILD_FAILED")).toBe(true);
+  });
+
+  it("skips --write-checkpoint in verify when RPC observations fail or any reconciliation step is unknown", async () => {
+    const dir = await makeTempDir();
+    const healthFailManifest = join(dir, "ok-verify.json");
+    const unknownVerifyManifest = join(dir, "unknown-verify.json");
+    const skipCpA = join(dir, "skip-health.json");
+    const skipCpB = join(dir, "skip-unknown.json");
+    const pkA = getTestnetPk("a");
+    const pkB = getTestnetPk("b");
+
+    await writeFile(
+      healthFailManifest,
+      JSON.stringify({
+        version: 1,
+        network: "testnet",
+        accounts: [{ alias: "a", source: "external", publicKey: pkA }],
+      }),
+    );
+    await writeFile(
+      unknownVerifyManifest,
+      JSON.stringify({
+        version: 1,
+        network: "testnet",
+        accounts: [
+          { alias: "a", source: "external", publicKey: pkA },
+          { alias: "b", source: "external", publicKey: pkB },
+        ],
+        payments: [{ from: "a", to: "b", asset: "native", amount: "5" }],
+      }),
+    );
+
+    // 1. Optional getHealth failure during verify -> RPC_OBSERVATION_FAILED -> skips checkpoint write
+    const capA = captureIo();
+    expect(
+      await runCli(["verify", healthFailManifest, "--write-checkpoint", skipCpA, "--json"], capA.io, {
+        createRpcClient: () =>
+          createFakeRpc({
+            getAccountEntry: (id) => Promise.resolve(accountEntry(id)),
+            getHealth: () => Promise.reject(new Error("health unavailable")),
+          }),
+      }),
+    ).toBe(CLI_EXIT_CODES.RPC_OR_IO_ERROR);
+    expect(capA.stdoutLines.join("\n")).toContain("CHECKPOINT_WRITE_SKIPPED");
+    await expect(readFile(skipCpA, "utf8")).rejects.toThrow();
+
+    // 2. Unverifiable payment (unknown > 0) during verify -> skips checkpoint write
+    const capB = captureIo();
+    expect(
+      await runCli(
+        ["verify", unknownVerifyManifest, "--write-checkpoint", skipCpB, "--json"],
+        capB.io,
+        {
+          createRpcClient: () =>
+            createFakeRpc({
+              getAccountEntry: (id) => Promise.resolve(accountEntry(id)),
+            }),
+        },
+      ),
+    ).toBe(CLI_EXIT_CODES.RECONCILIATION_MISMATCH);
+    expect(capB.stdoutLines.join("\n")).toContain("CHECKPOINT_WRITE_SKIPPED");
+    await expect(readFile(skipCpB, "utf8")).rejects.toThrow();
   });
 });

@@ -36,4 +36,4 @@ export {
   type CliStructuredDiagnostic,
   type FriendbotStepExecution,
 } from "./cli.js";
-export type { BuiltUnsignedStepOutput } from "./seed-helpers.js";
+export type { BuiltUnsignedStepOutput, UnsignedBuildErrorCode } from "./seed-helpers.js";
