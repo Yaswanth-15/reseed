@@ -2026,4 +2026,120 @@ describe("execution request mapping", () => {
       "INCONSISTENT_ACTION",
     );
   });
+
+  it("rejects identities with extra own fields or inherited components", () => {
+    const plan = buildPlan();
+    const payment = reconciled(getStep(plan, "payment:0"), "unknown", "none");
+    const valid = baseIdentity();
+
+    const withExtra = { ...valid, note: TEST_ONLY_FAKE_SECRET } as PaymentIdentity;
+    expectErrorCode(
+      mapExecutionStepToRequests(
+        payment,
+        paymentContext(plan, { paymentIdentities: new Map([["payment:0", withExtra]]) }),
+      ),
+      "PAYMENT_IDENTITY_MISMATCH",
+    );
+
+    const inherited = Object.create(valid) as PaymentIdentity;
+    expectErrorCode(
+      mapExecutionStepToRequests(
+        payment,
+        paymentContext(plan, { paymentIdentities: new Map([["payment:0", inherited]]) }),
+      ),
+      "PAYMENT_IDENTITY_MISMATCH",
+    );
+  });
+
+  it("rejects identities with non-enumerable, symbol-keyed, or custom-prototype fields", () => {
+    const plan = buildPlan();
+    const payment = reconciled(getStep(plan, "payment:0"), "unknown", "none");
+    const valid = baseIdentity();
+
+    const withHidden = { ...valid };
+    Object.defineProperty(withHidden, "note", {
+      value: TEST_ONLY_FAKE_SECRET,
+      enumerable: false,
+    });
+    const hiddenResult = mapExecutionStepToRequests(
+      payment,
+      paymentContext(plan, {
+        paymentIdentities: new Map([["payment:0", withHidden]]),
+      }),
+    );
+    expectErrorCode(hiddenResult, "PAYMENT_IDENTITY_MISMATCH");
+    expect(JSON.stringify(hiddenResult)).not.toContain(TEST_ONLY_FAKE_SECRET);
+
+    const withSymbol = {
+      ...valid,
+      [Symbol("note")]: TEST_ONLY_FAKE_SECRET,
+    } as PaymentIdentity;
+    const symbolResult = mapExecutionStepToRequests(
+      payment,
+      paymentContext(plan, { paymentIdentities: new Map([["payment:0", withSymbol]]) }),
+    );
+    expectErrorCode(symbolResult, "PAYMENT_IDENTITY_MISMATCH");
+    if (!symbolResult.ok) {
+      expect(symbolResult.error.message).not.toContain(TEST_ONLY_FAKE_SECRET);
+    }
+
+    const customPrototype: PaymentIdentity = { ...valid };
+    Object.setPrototypeOf(customPrototype, { inheritedNote: TEST_ONLY_FAKE_SECRET });
+    const prototypeResult = mapExecutionStepToRequests(
+      payment,
+      paymentContext(plan, {
+        paymentIdentities: new Map([["payment:0", customPrototype]]),
+      }),
+    );
+    expectErrorCode(prototypeResult, "PAYMENT_IDENTITY_MISMATCH");
+    if (!prototypeResult.ok) {
+      expect(prototypeResult.error.message).not.toContain(TEST_ONLY_FAKE_SECRET);
+    }
+
+    // A null-prototype plain object with exactly the four fields is accepted.
+    const nullPrototype: PaymentIdentity = { ...valid };
+    Object.setPrototypeOf(nullPrototype, null);
+    const accepted = mapExecutionStepToRequests(
+      payment,
+      paymentContext(plan, {
+        paymentIdentities: new Map([["payment:0", nullPrototype]]),
+      }),
+    );
+    expect(accepted.ok).toBe(true);
+  });
+
+  it("rejects payment payload substitutions in source and destination", () => {
+    const plan = buildPlan();
+    const paymentStep = getStep(plan, "payment:0");
+    if (paymentStep.kind !== "payment") {
+      throw new Error("Expected payment step.");
+    }
+
+    const cases = [
+      {
+        payment: { ...paymentStep.payment, from: "carol" },
+        identityInput: { ...DEFAULT_PAYMENT_IDENTITY_INPUT, sourceAccount: PK_C },
+      },
+      {
+        payment: { ...paymentStep.payment, to: "alice" },
+        identityInput: { ...DEFAULT_PAYMENT_IDENTITY_INPUT, destinationAccount: PK_A },
+      },
+    ];
+
+    for (const testCase of cases) {
+      const substituted: ExecutionPlanStep = { ...paymentStep, payment: testCase.payment };
+      const substitutedIdentity = derivePaymentIdentitiesForManifest([
+        testCase.identityInput,
+      ])[0] as PaymentIdentity;
+      expectErrorCode(
+        mapExecutionStepToRequests(
+          reconciled(substituted, "unknown", "none"),
+          paymentContext(plan, {
+            paymentIdentities: new Map([["payment:0", substitutedIdentity]]),
+          }),
+        ),
+        "INCONSISTENT_ACTION",
+      );
+    }
+  });
 });
