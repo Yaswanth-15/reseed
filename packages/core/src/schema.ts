@@ -68,6 +68,13 @@ const ACCOUNT_OPTIONS_KEYS = new Set([
   "homeDomain",
   "signers",
 ]);
+// Manifest account option keys map to Stellar `SetOptions` fields.
+// https://developers.stellar.org/docs/learn/fundamentals/transactions/list-of-operations#set-options
+const ACCOUNT_OPTIONS_KEYS_MESSAGE = [...ACCOUNT_OPTIONS_KEYS].map((key) => `"${key}"`).join(", ");
+// Stellar issued asset codes are 1-12 ASCII alphanumeric characters.
+// https://developers.stellar.org/docs/learn/fundamentals/stellar-data-structures/assets
+const ASSET_CODE_RULE =
+  '1-12 ASCII alphanumeric characters matching ^[A-Za-z0-9]{1,12}$ (for example, "USDC")';
 const THRESHOLD_KEYS = new Set(["masterWeight", "low", "medium", "high"]);
 const ACCOUNT_SIGNER_KEYS = new Set(["type", "alias", "weight"]);
 const ED25519_SIGNER_KEYS = new Set(["type", "publicKey", "weight"]);
@@ -269,7 +276,7 @@ function validateAssetCodeField(
       diagnostics,
       "INVALID_ASSET_CODE",
       path,
-      "Asset code must be 1 to 12 ASCII alphanumeric characters.",
+      `Asset code must be ${ASSET_CODE_RULE}.`,
     );
     return undefined;
   }
@@ -281,7 +288,12 @@ function validateAssetCodeField(
     });
     return value;
   } catch {
-    addDiag(diagnostics, "INVALID_ASSET_CODE", path, "Asset code is invalid.");
+    addDiag(
+      diagnostics,
+      "INVALID_ASSET_CODE",
+      path,
+      `Asset code failed Stellar trustline encoding; expected ${ASSET_CODE_RULE}.`,
+    );
     return undefined;
   }
 }
@@ -767,7 +779,7 @@ function validateAccountOptions(
       diagnostics,
       "INVALID_TYPE",
       path,
-      "Account options must specify at least one option when present.",
+      `Account options must specify at least one option when present; allowed keys: ${ACCOUNT_OPTIONS_KEYS_MESSAGE}.`,
     );
     return undefined;
   }
