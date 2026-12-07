@@ -319,6 +319,66 @@ describe("packages/core manifest schema & validation", () => {
     expect(nativeTrustline.ok).toBe(false);
   });
 
+  it("emits actionable diagnostics for empty account options and invalid asset codes", () => {
+    const emptyOptions = validateManifestSchema({
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        {
+          alias: "admin",
+          source: "external",
+          publicKey: TEST_PK_A,
+          options: {},
+        },
+      ],
+    });
+    expect(emptyOptions.ok).toBe(false);
+    if (!emptyOptions.ok) {
+      expect(emptyOptions.diagnostics).toEqual([
+        {
+          severity: "error",
+          phase: "schema",
+          code: "INVALID_TYPE",
+          path: "accounts[0].options",
+          message:
+            'Account options must specify at least one option when present; allowed keys: "inflationDest", "setFlags", "clearFlags", "thresholds", "homeDomain", "signers".',
+        },
+      ]);
+    }
+
+    for (const badCode of [
+      "",
+      "TOOLONGCODE13",
+      "US$C",
+      "bad code",
+      "US\u0000C",
+      TEST_ONLY_FAKE_SECRET,
+    ]) {
+      const res = validateManifestSchema({
+        version: 1,
+        network: "quickstart",
+        accounts: [{ alias: "issuer", source: "external", publicKey: TEST_PK_A }],
+        assets: [{ alias: "tok", code: badCode, issuer: "issuer" }],
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.diagnostics).toEqual([
+          {
+            severity: "error",
+            phase: "schema",
+            code: "INVALID_ASSET_CODE",
+            path: "assets[0].code",
+            message:
+              'Asset code must be 1-12 ASCII alphanumeric characters matching ^[A-Za-z0-9]{1,12}$ (for example, "USDC").',
+          },
+        ]);
+        if (badCode.length > 0) {
+          expect(res.diagnostics[0]?.message).not.toContain(badCode);
+        }
+      }
+    }
+  });
+
   it("enforces exact decimal precision, amount limits, thresholds, weights, flags, and homeDomain", () => {
     for (const badAmount of ["0", "0.0000000", "-10", "1e5", "1.12345678", "922337203685.4775808", 10]) {
       const res = validateManifestSchema({
