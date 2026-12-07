@@ -365,4 +365,117 @@ describe("packages/core DAG planner", () => {
       expect(deletedTrustline.diagnostics[0]?.path).toBe("payments[0].to");
     }
   });
+
+  it("keeps disconnected mixed-declaration subgraphs byte-identical across repeated planning", () => {
+    const manifest = {
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        { alias: "zeta", source: "external", publicKey: TEST_PK_A },
+        { alias: "alpha", source: "external", publicKey: TEST_PK_B },
+      ],
+      payments: [
+        { from: "zeta", to: "alpha", asset: "native", amount: "1" },
+        { from: "alpha", to: "zeta", asset: "native", amount: "2" },
+      ],
+      sacs: [
+        { asset: "native", source: "zeta" },
+        { asset: "native", source: "alpha" },
+      ],
+    };
+    const first = validateAndBuildExecutionPlan(manifest);
+    const second = validateAndBuildExecutionPlan(manifest);
+    const projection = (plan: typeof first) =>
+      JSON.stringify(plan.steps.map(({ id, wave, dependsOn }) => ({ id, wave, dependsOn })));
+    expect(projection(first)).toBe(projection(second));
+    expect(first.steps.map((step) => step.id)).toEqual([
+      accountNodeId("zeta"), accountNodeId("alpha"),
+      sacNodeId(0), sacNodeId(1), paymentNodeId(0), paymentNodeId(1),
+    ]);
+  });
+
+  it("does not let a zero-limit trustline satisfy either non-issuer payment prerequisite", () => {
+    const base = {
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        { alias: "issuer", source: "external", publicKey: TEST_PK_A },
+        { alias: "sender", source: "external", publicKey: TEST_PK_B },
+        { alias: "recipient", source: "external", publicKey: TEST_PK_A },
+      ],
+      assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+    };
+    const senderDeleted = buildExecutionPlan(validateAndResolveManifest({
+      ...base,
+      trustlines: [
+        { account: "sender", asset: "usdc", limit: "0" },
+        { account: "recipient", asset: "usdc", limit: "100" },
+      ],
+      payments: [{ from: "sender", to: "recipient", asset: "usdc", amount: "1" }],
+    }));
+    expect(senderDeleted.ok).toBe(false);
+    if (!senderDeleted.ok) {
+      expect(senderDeleted.diagnostics.some((d) =>
+        d.code === "PLAN_MISSING_DEPENDENCY" && d.path === "payments[0].from",
+      )).toBe(true);
+    }
+    const recipientDeleted = buildExecutionPlan(validateAndResolveManifest({
+      ...base,
+      trustlines: [
+        { account: "sender", asset: "usdc", limit: "100" },
+        { account: "recipient", asset: "usdc", limit: "0" },
+      ],
+      payments: [{ from: "sender", to: "recipient", asset: "usdc", amount: "1" }],
+    }));
+    expect(recipientDeleted.ok).toBe(false);
+    if (!recipientDeleted.ok) {
+      expect(recipientDeleted.diagnostics.some((d) =>
+        d.code === "PLAN_MISSING_DEPENDENCY" && d.path === "payments[0].to",
+      )).toBe(true);
+    }
+    const issuerPayment = validateAndBuildExecutionPlan({
+      ...base,
+      trustlines: [{ account: "recipient", asset: "usdc", limit: "100" }],
+      payments: [{ from: "issuer", to: "recipient", asset: "usdc", amount: "1" }],
+    });
+    expect(issuerPayment.stepById[paymentNodeId(0)]?.dependsOn).not.toContain(
+      trustlineNodeId(0),
+    );
+  });
+
+  it("orders native and issued SAC declarations before payments with explicit dependencies", () => {
+    const plan = validateAndBuildExecutionPlan({
+      version: 1,
+      network: "quickstart",
+      accounts: [
+        { alias: "issuer", source: "external", publicKey: TEST_PK_A },
+        { alias: "holder", source: "external", publicKey: TEST_PK_B },
+      ],
+      assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
+      sacs: [
+        { asset: "native", source: "holder" },
+        { asset: "usdc", source: "holder" },
+      ],
+      trustlines: [{ account: "holder", asset: "usdc", limit: "100" }],
+      payments: [{ from: "issuer", to: "holder", asset: "usdc", amount: "1" }],
+    });
+    const nativeSac = plan.stepById[sacNodeId(0)];
+    const issuedSac = plan.stepById[sacNodeId(1)];
+    const payment = plan.stepById[paymentNodeId(0)];
+    expect(nativeSac?.kind).toBe("sac");
+    expect(issuedSac?.kind).toBe("sac");
+    expect(nativeSac?.dependsOn).toContain(accountNodeId("holder"));
+    expect(issuedSac?.dependsOn).toContain(accountNodeId("holder"));
+    expect(issuedSac?.dependsOn).toContain(assetNodeId("usdc"));
+    expect(nativeSac?.wave).toBe(0);
+    expect(issuedSac?.wave).toBe(1);
+    expect(payment?.kind).toBe("payment");
+    expect(plan.steps.findIndex((step) => step.id === sacNodeId(0))).toBeLessThan(
+      plan.steps.findIndex((step) => step.id === paymentNodeId(0)),
+    );
+    expect(plan.steps.findIndex((step) => step.id === sacNodeId(1))).toBeLessThan(
+      plan.steps.findIndex((step) => step.id === paymentNodeId(0)),
+    );
+  });
+
 });
