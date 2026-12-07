@@ -374,9 +374,10 @@ describe("packages/core DAG planner", () => {
         { alias: "zeta", source: "external", publicKey: TEST_PK_A },
         { alias: "alpha", source: "external", publicKey: TEST_PK_B },
       ],
+      assets: [{ alias: "usdc", code: "USDC", issuer: "alpha" }],
       sacs: [
-        { asset: "native", source: "alpha" },
         { asset: "native", source: "zeta" },
+        { asset: "usdc", source: "alpha" },
       ],
     };
     const first = validateAndBuildExecutionPlan(manifest);
@@ -385,8 +386,11 @@ describe("packages/core DAG planner", () => {
       JSON.stringify(plan.steps.map(({ id, wave, dependsOn }) => ({ id, wave, dependsOn })));
     expect(projection(first)).toBe(projection(second));
     expect(first.steps.map((step) => step.id)).toEqual([
-      accountNodeId("zeta"), accountNodeId("alpha"),
-      sacNodeId(0), sacNodeId(1),
+      accountNodeId("zeta"),
+      accountNodeId("alpha"),
+      assetNodeId("usdc"),
+      sacNodeId(0),
+      sacNodeId(1),
     ]);
   });
 
@@ -439,7 +443,7 @@ describe("packages/core DAG planner", () => {
       trustlines: [{ account: "recipient", asset: "usdc", limit: "100" }],
       payments: [{ from: "issuer", to: "recipient", asset: "usdc", amount: "1" }],
     });
-    expect(issuerPayment.stepById[paymentNodeId(0)]?.dependsOn).not.toContain(
+    expect(issuerPayment.stepById[paymentNodeId(0)]?.dependsOn).toContain(
       trustlineNodeId(0),
     );
   });
