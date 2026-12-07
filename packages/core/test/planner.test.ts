@@ -468,8 +468,8 @@ describe("packages/core DAG planner", () => {
     expect(nativeSac?.dependsOn).toContain(accountNodeId("holder"));
     expect(issuedSac?.dependsOn).toContain(accountNodeId("holder"));
     expect(issuedSac?.dependsOn).toContain(assetNodeId("usdc"));
-    expect(nativeSac?.wave).toBe(0);
-    expect(issuedSac?.wave).toBe(1);
+    expect(nativeSac?.wave).toBe(1);
+    expect(issuedSac?.wave).toBe(2);
     expect(payment?.kind).toBe("payment");
     expect(plan.steps.findIndex((step) => step.id === sacNodeId(0))).toBeLessThan(
       plan.steps.findIndex((step) => step.id === paymentNodeId(0)),
