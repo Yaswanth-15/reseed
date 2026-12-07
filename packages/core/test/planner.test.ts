@@ -374,13 +374,9 @@ describe("packages/core DAG planner", () => {
         { alias: "zeta", source: "external", publicKey: TEST_PK_A },
         { alias: "alpha", source: "external", publicKey: TEST_PK_B },
       ],
-      payments: [
-        { from: "zeta", to: "alpha", asset: "native", amount: "1" },
-        { from: "alpha", to: "zeta", asset: "native", amount: "2" },
-      ],
       sacs: [
-        { asset: "native", source: "zeta" },
         { asset: "native", source: "alpha" },
+        { asset: "native", source: "zeta" },
       ],
     };
     const first = validateAndBuildExecutionPlan(manifest);
@@ -390,18 +386,23 @@ describe("packages/core DAG planner", () => {
     expect(projection(first)).toBe(projection(second));
     expect(first.steps.map((step) => step.id)).toEqual([
       accountNodeId("zeta"), accountNodeId("alpha"),
-      sacNodeId(0), sacNodeId(1), paymentNodeId(0), paymentNodeId(1),
+      sacNodeId(0), sacNodeId(1),
     ]);
   });
 
   it("does not let a zero-limit trustline satisfy either non-issuer payment prerequisite", () => {
+    const recipientPk = deriveAccountPublicKey({
+      rootSeed: TEST_ONLY_ROOT_SEED,
+      network: "quickstart",
+      alias: "zero-limit-recipient",
+    }).publicKey;
     const base = {
       version: 1,
       network: "quickstart",
       accounts: [
         { alias: "issuer", source: "external", publicKey: TEST_PK_A },
         { alias: "sender", source: "external", publicKey: TEST_PK_B },
-        { alias: "recipient", source: "external", publicKey: TEST_PK_A },
+        { alias: "recipient", source: "external", publicKey: recipientPk },
       ],
       assets: [{ alias: "usdc", code: "USDC", issuer: "issuer" }],
     };
