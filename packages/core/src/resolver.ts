@@ -281,8 +281,9 @@ function resolveValidatedManifestReferences(manifest: ReseedManifest): ManifestR
       if (
         funder !== undefined &&
         (funder.alias === account.alias ||
-          canonicalAccountIdentityByAlias.get(funder.alias) ===
-            canonicalAccountIdentityByAlias.get(account.alias))
+          (canonicalAccountIdentityByAlias.get(funder.alias) !== undefined &&
+            canonicalAccountIdentityByAlias.get(funder.alias) ===
+              canonicalAccountIdentityByAlias.get(account.alias)))
       ) {
         addDiag(
           diagnostics,
@@ -308,8 +309,9 @@ function resolveValidatedManifestReferences(manifest: ReseedManifest): ManifestR
       if (
         dest !== undefined &&
         (dest.alias === account.alias ||
-          canonicalAccountIdentityByAlias.get(dest.alias) ===
-            canonicalAccountIdentityByAlias.get(account.alias))
+          (canonicalAccountIdentityByAlias.get(dest.alias) !== undefined &&
+            canonicalAccountIdentityByAlias.get(dest.alias) ===
+              canonicalAccountIdentityByAlias.get(account.alias)))
       ) {
         addDiag(
           diagnostics,
