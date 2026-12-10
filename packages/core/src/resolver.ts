@@ -74,6 +74,13 @@ function addDiag(
   diagnostics.push(createDiagnostic("resolver", code, path, message));
 }
 
+function selfReferenceMessage(context: string, sourceAlias: string, targetAlias: string): string {
+  if (sourceAlias === targetAlias) {
+    return `${context}: alias self-reference because "${sourceAlias}" refers to itself.`;
+  }
+  return `${context}: canonical-identity self-reference because aliases "${sourceAlias}" and "${targetAlias}" resolve to the same ledger account identity.`;
+}
+
 function resolveTypedAlias(
   symbolsByAlias: ReadonlyMap<string, readonly DeclaredSymbol[]>,
   alias: string,
@@ -97,7 +104,7 @@ function resolveTypedAlias(
       diagnostics,
       "AMBIGUOUS_REFERENCE",
       path,
-      `Reference "${alias}" is ambiguous across multiple declarations (${kinds}).`,
+      `Reference "${alias}" is ambiguous across multiple declarations (${kinds}). Aliases must be globally unique across all manifest sections (accounts, assets, trustlines, payments, and sacs).`,
     );
     return undefined;
   }
@@ -110,7 +117,7 @@ function resolveTypedAlias(
       diagnostics,
       "WRONG_RESOURCE_TYPE",
       path,
-      `Reference "${alias}" resolves to "${match.kind}", expected "${expectedKind}".`,
+      `Expected a "${expectedKind}" reference for alias "${alias}", but the declared resource kind is "${match.kind}".`,
     );
     return undefined;
   }
@@ -271,12 +278,21 @@ function resolveValidatedManifestReferences(manifest: ReseedManifest): ManifestR
         `${accountPath}.funding.from`,
         diagnostics,
       );
-      if (funder !== undefined && funder.alias === account.alias) {
+      if (
+        funder !== undefined &&
+        (funder.alias === account.alias ||
+          canonicalAccountIdentityByAlias.get(funder.alias) ===
+            canonicalAccountIdentityByAlias.get(account.alias))
+      ) {
         addDiag(
           diagnostics,
           "SELF_REFERENCE",
           `${accountPath}.funding.from`,
-          `Account "${account.alias}" cannot fund itself via createAccount.`,
+          selfReferenceMessage(
+            `Account "${account.alias}" cannot fund itself via createAccount`,
+            account.alias,
+            funder.alias,
+          ),
         );
       }
     }
@@ -289,12 +305,21 @@ function resolveValidatedManifestReferences(manifest: ReseedManifest): ManifestR
         `${accountPath}.options.inflationDest`,
         diagnostics,
       );
-      if (dest !== undefined && dest.alias === account.alias) {
+      if (
+        dest !== undefined &&
+        (dest.alias === account.alias ||
+          canonicalAccountIdentityByAlias.get(dest.alias) ===
+            canonicalAccountIdentityByAlias.get(account.alias))
+      ) {
         addDiag(
           diagnostics,
           "SELF_REFERENCE",
           `${accountPath}.options.inflationDest`,
-          `Account "${account.alias}" cannot set itself as inflationDest.`,
+          selfReferenceMessage(
+            `Account "${account.alias}" cannot set itself as inflationDest`,
+            account.alias,
+            dest.alias,
+          ),
         );
       }
     }
@@ -312,21 +337,21 @@ function resolveValidatedManifestReferences(manifest: ReseedManifest): ManifestR
             `${signerPath}.alias`,
             diagnostics,
           );
-          if (target !== undefined && target.alias === account.alias) {
-            addDiag(
-              diagnostics,
-              "SELF_REFERENCE",
-              `${signerPath}.alias`,
-              `Account "${account.alias}" cannot reference itself as a secondary signer.`,
-            );
-          }
           const targetPk = target !== undefined ? knownPublicKeyByAlias.get(target.alias) : undefined;
-          if (targetPk !== undefined && knownPk !== undefined && targetPk === knownPk) {
+          if (
+            target !== undefined &&
+            (target.alias === account.alias ||
+              (targetPk !== undefined && knownPk !== undefined && targetPk === knownPk))
+          ) {
             addDiag(
               diagnostics,
               "SELF_REFERENCE",
               `${signerPath}.alias`,
-              `Account "${account.alias}" cannot reference an alias resolving to its own master public key.`,
+              selfReferenceMessage(
+                `Account "${account.alias}" cannot reference itself as a secondary signer`,
+                account.alias,
+                target.alias,
+              ),
             );
           }
           signerIdentity =
@@ -337,7 +362,7 @@ function resolveValidatedManifestReferences(manifest: ReseedManifest): ManifestR
               diagnostics,
               "SELF_REFERENCE",
               `${signerPath}.publicKey`,
-              `Account "${account.alias}" cannot specify its own master public key as a secondary signer.`,
+              `Account "${account.alias}" has a canonical-identity self-reference: the signer public key matches its own master public key.`,
             );
           }
           signerIdentity = `ed25519:${signer.publicKey}`;
@@ -461,7 +486,11 @@ function resolveValidatedManifestReferences(manifest: ReseedManifest): ManifestR
           diagnostics,
           "SELF_REFERENCE",
           `${tlPath}.account`,
-          `Issuer account "${holderSym.alias}" cannot create a trustline to its own issued asset "${resolvedAsset.alias}".`,
+          selfReferenceMessage(
+            `Issuer account "${resolvedAsset.issuer}" cannot create a trustline to its own issued asset "${resolvedAsset.alias}"`,
+            holderSym.alias,
+            resolvedAsset.issuer,
+          ),
         );
       }
     }
@@ -498,7 +527,11 @@ function resolveValidatedManifestReferences(manifest: ReseedManifest): ManifestR
           diagnostics,
           "SELF_REFERENCE",
           `${paymentPath}.to`,
-          `Payment source and destination cannot both resolve to account "${fromSym.alias}".`,
+          selfReferenceMessage(
+            "Payment source and destination cannot resolve to the same account",
+            fromSym.alias,
+            toSym.alias,
+          ),
         );
       }
     }
